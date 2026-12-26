@@ -71,6 +71,8 @@ jobs:
           docker builder prune -af || true
           df -h /
       - uses: actions/checkout@v4
+      - name: Set the release version
+        run: python3 scripts/set_release_version.py "$VERSION"
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
         with:
