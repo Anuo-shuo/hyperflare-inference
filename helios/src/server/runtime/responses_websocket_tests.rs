@@ -2981,6 +2981,7 @@ async fn responses_compaction_real_prefix_cache_reuses_cached_tokens_over_http_s
         sleep_on_idle: None,
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
         wake_on_request: false,
+        drop_hosted_tools: false,
         last_activity_ms: std::sync::atomic::AtomicU64::new(0),
         shutdown_tx,
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
