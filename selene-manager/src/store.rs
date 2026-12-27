@@ -718,7 +718,20 @@ fn put_ref(sessions: &HashMap<u64, Session>, connection: u64, transfer: u64) -> 
 
 impl Store {
     pub fn open(config: Config) -> Result<Self> {
-        Self::open_with_hooks(config, |dir, _| disk::probe_direct_io_in_dir(dir), |_| {})
+        let mut observer = crate::control::NoopObserver;
+        Self::open_with_observer(config, &mut observer)
+    }
+
+    pub(crate) fn open_with_observer(
+        config: Config,
+        observer: &mut dyn crate::control::StartupObserver,
+    ) -> Result<Self> {
+        Self::open_with_hooks_and_observer(
+            config,
+            |dir, _| disk::probe_direct_io_in_dir(dir),
+            |_| {},
+            observer,
+        )
     }
 
     #[cfg(test)]
@@ -729,78 +742,220 @@ impl Store {
         Self::open_with_hooks(config, probe_direct, |_| {})
     }
 
+    #[cfg(test)]
     fn open_with_hooks(
         config: Config,
         probe_direct: impl FnOnce(&std::fs::File, &Path) -> Result<()>,
         after_bind: impl FnOnce(&Path),
     ) -> Result<Self> {
-        config.validate()?;
-        let memory = usize::try_from(config.memory)
-            .map_err(|_| invalid("--memory is too large for this host"))?;
-        let staging = usize::try_from(config.staging)
-            .map_err(|_| invalid("--staging is too large for this host"))?;
-        let name_lock = crate::local::lock_pool(&config.name, &config.socket)?;
+        let mut observer = crate::control::NoopObserver;
+        Self::open_with_hooks_and_observer(config, probe_direct, after_bind, &mut observer)
+    }
+
+    fn open_with_hooks_and_observer(
+        config: Config,
+        probe_direct: impl FnOnce(&std::fs::File, &Path) -> Result<()>,
+        after_bind: impl FnOnce(&Path),
+        observer: &mut dyn crate::control::StartupObserver,
+    ) -> Result<Self> {
+        observer.begin_phase("Acquire pool lock", None);
+        if let Err(error) = config.validate() {
+            observer.fail_phase("invalid configuration");
+            return Err(error);
+        }
+        let memory = match usize::try_from(config.memory) {
+            Ok(memory) => memory,
+            Err(_) => {
+                observer.fail_phase("memory size out of range");
+                return Err(invalid("--memory is too large for this host"));
+            }
+        };
+        let staging = match usize::try_from(config.staging) {
+            Ok(staging) => staging,
+            Err(_) => {
+                observer.fail_phase("staging size out of range");
+                return Err(invalid("--staging is too large for this host"));
+            }
+        };
+        let name_lock = match crate::local::lock_pool(&config.name, &config.socket) {
+            Ok(lock) => lock,
+            Err(error) => {
+                observer.fail_phase("pool lock failed");
+                return Err(error);
+            }
+        };
+        observer.finish_phase(&format!("pool {}", config.name));
         let wakeup: Arc<std::sync::OnceLock<tokio::sync::mpsc::Sender<StoreCommand>>> =
             Arc::new(std::sync::OnceLock::new());
         let mut writers = Vec::new();
-        if config.root.is_some() {
+        let (lock, recovered) = if let Some(root) = config.root.as_ref() {
+            observer.begin_phase("Prepare NVMe storage", None);
             for _ in 0..WRITEBACK_WORKERS {
-                writers.push(
-                    Self::disk_thread(&config, &wakeup, "manager-writeback").map_err(|error| {
-                        invalid(format!(
+                match Self::disk_thread(&config, &wakeup, "manager-writeback") {
+                    Ok(writer) => writers.push(writer),
+                    Err(error) => {
+                        observer.fail_phase("io_uring setup failed");
+                        return Err(invalid(format!(
                             "the store cannot start its disk threads: {error}. The manager needs \
                              io_uring: allow io_uring_setup, io_uring_enter and io_uring_register in \
                              the container's seccomp profile"
-                        ))
-                    })?,
-                );
+                        )));
+                    }
+                }
             }
-        }
-        let lock = config
-            .root
-            .as_ref()
-            .map(|root| {
-                disk::RootLock::acquire(root)
-                    .map_err(|error| step_error("lock the root", root, invalid(error.to_string())))
-            })
-            .transpose()?;
-        let recovered = match (&config.root, &lock) {
-            (Some(root), Some(lock)) => {
-                let pinned = lock.directory_file();
-                disk::verify_pinned_root(root, pinned)
-                    .map_err(|error| step_error("verify root", root, error))?;
-                disk::check_pool_name_at(pinned, root, &config.name)
-                    .map_err(|error| step_error("check pool name in", root, error))?;
-                probe_direct(pinned, root)
-                    .map_err(|error| step_error("probe direct I/O", root, error))?;
-                disk::verify_pinned_root(root, pinned)
-                    .map_err(|error| step_error("verify root", root, error))?;
-                disk::recover_pinned(pinned, root, &config.name)
-                    .map_err(|error| step_error("recover", root, error))?
+            let lock = match disk::RootLock::acquire(root) {
+                Ok(lock) => lock,
+                Err(error) => {
+                    observer.fail_phase("root lock failed");
+                    return Err(step_error("lock the root", root, invalid(error.to_string())));
+                }
+            };
+            let pinned = lock.directory_file();
+            if let Err(error) = disk::verify_pinned_root(root, pinned) {
+                observer.fail_phase("root verification failed");
+                return Err(step_error("verify root", root, error));
             }
-            _ => Vec::new(),
+            if let Err(error) = disk::check_pool_name_at(pinned, root, &config.name) {
+                observer.fail_phase("pool name mismatch");
+                return Err(step_error("check pool name in", root, error));
+            }
+            if let Err(error) = probe_direct(pinned, root) {
+                observer.fail_phase("O_DIRECT probe failed");
+                return Err(step_error("probe direct I/O", root, error));
+            }
+            if let Err(error) = disk::verify_pinned_root(root, pinned) {
+                observer.fail_phase("root verification failed");
+                return Err(step_error("verify root", root, error));
+            }
+            observer.finish_phase(&format!(
+                "{} · {} io_uring workers · O_DIRECT",
+                root.display(),
+                WRITEBACK_WORKERS
+            ));
+
+            observer.begin_phase("Recover NVMe cache", None);
+            let recovered = match disk::recover_pinned_with_progress(
+                pinned,
+                root,
+                &config.name,
+                &mut |done, total, records, bytes| {
+                    observer.update_phase(
+                        &format!(
+                            "{done}/{total} namespaces · {records} records ({})",
+                            crate::control::format_binary_bytes(bytes)
+                        ),
+                        Some((done as u64, total as u64)),
+                    );
+                },
+            ) {
+                Ok(recovered) => recovered,
+                Err(error) => {
+                    observer.fail_phase("recovery failed");
+                    return Err(step_error("recover", root, error));
+                }
+            };
+            let total_namespaces = recovered.len();
+            let total_records: usize = recovered.iter().map(|ns| ns.records.len()).sum();
+            let total_bytes: u64 = recovered
+                .iter()
+                .flat_map(|ns| ns.records.iter())
+                .map(|r| r.header.length(r.row))
+                .sum();
+            let recovery_detail = if total_records == 0 {
+                "empty store".to_owned()
+            } else {
+                format!(
+                    "{total_namespaces} {} · {total_records} {} · {}",
+                    if total_namespaces == 1 {
+                        "namespace"
+                    } else {
+                        "namespaces"
+                    },
+                    if total_records == 1 {
+                        "record"
+                    } else {
+                        "records"
+                    },
+                    crate::control::format_binary_bytes(total_bytes)
+                )
+            };
+            observer.finish_phase(&recovery_detail);
+            (Some(lock), recovered)
+        } else {
+            (None, Vec::new())
         };
-        let local = Local::open(&config.region_name()?, memory, staging).map_err(|error| {
-            step_error(
-                "open shared memory in",
-                Path::new(crate::local::SHM_ROOT),
-                error,
-            )
-        })?;
+        observer.begin_phase("Open shared memory", None);
+        let region_name = match config.region_name() {
+            Ok(name) => name,
+            Err(error) => {
+                observer.fail_phase("invalid socket path");
+                return Err(error);
+            }
+        };
+        let mut shm_notices = Vec::new();
+        let local = match Local::open_collecting_notices(
+            &region_name,
+            memory,
+            staging,
+            &mut shm_notices,
+        ) {
+            Ok(local) => local,
+            Err(error) => {
+                observer.fail_phase("shared memory open failed");
+                for notice in shm_notices {
+                    observer.warn(&notice);
+                }
+                return Err(step_error(
+                    "open shared memory in",
+                    Path::new(crate::local::SHM_ROOT),
+                    error,
+                ));
+            }
+        };
+        let mut shm_detail = format!(
+            "{} arena · {} staging · {} gen {:016x}",
+            crate::control::format_binary_bytes(config.memory),
+            crate::control::format_binary_bytes(config.staging),
+            if local.reused_regions() {
+                "reused"
+            } else {
+                "created"
+            },
+            local.regions_generation()
+        );
+        if local.held_for_previous_run() {
+            shm_detail.push_str(" · prior holders active");
+        }
         let memory = local.arena();
         let staging = local.staging();
         let marker = local.directory().join("last-shutdown");
         let shutdown_unflushed = match fs::read_to_string(&marker) {
             Ok(counts) => {
-                fs::remove_file(&marker)?;
+                if let Err(error) = fs::remove_file(&marker) {
+                    observer.fail_phase("shutdown marker cleanup failed");
+                    for notice in shm_notices {
+                        observer.warn(&notice);
+                    }
+                    return Err(error);
+                }
                 counts
                     .trim()
                     .split_once(' ')
                     .and_then(|(records, bytes)| Some((records.parse().ok()?, bytes.parse().ok()?)))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
+            Err(error) => {
+                observer.fail_phase("shutdown marker read failed");
+                for notice in shm_notices {
+                    observer.warn(&notice);
+                }
+                return Err(error);
+            }
         };
+        observer.finish_phase(&shm_detail);
+        for notice in shm_notices {
+            observer.warn(&notice);
+        }
         let mut store = Self {
             _name_lock: name_lock,
             config: config.clone(),
@@ -839,20 +994,26 @@ impl Store {
             wakeup,
             window_released: Arc::new(AtomicBool::new(false)),
         };
-        let mut recovered_age = Vec::new();
-        for recovered in recovered {
-            let mut namespace = store.new_namespace(recovered.descriptor)?;
-            let id = namespace.descriptor.namespace_id();
-            for record in recovered.records {
-                let header = record.header;
-                let row = record.row;
-                let modified = record.modified;
-                let extent = record.extent;
-                recovered_age.push((modified, id, header.key));
-                let bytes = header.length(row);
-                namespace
-                    .tree
-                    .insert(
+        if store.config.root.is_some() && store._lock.is_some() {
+            observer.begin_phase("Finalize NVMe store", None);
+            let mut recovered_age = Vec::new();
+            for recovered in recovered {
+                let mut namespace = match store.new_namespace(recovered.descriptor) {
+                    Ok(namespace) => namespace,
+                    Err(error) => {
+                        observer.fail_phase("namespace index failed");
+                        return Err(error);
+                    }
+                };
+                let id = namespace.descriptor.namespace_id();
+                for record in recovered.records {
+                    let header = record.header;
+                    let row = record.row;
+                    let modified = record.modified;
+                    let extent = record.extent;
+                    recovered_age.push((modified, id, header.key));
+                    let bytes = header.length(row);
+                    if let Err(error) = namespace.tree.insert(
                         header.key,
                         header.parent,
                         header.bucket,
@@ -872,30 +1033,56 @@ impl Store {
                             admitted: Instant::now(),
                             bytes,
                         },
-                    )
-                    .map_err(|e| invalid(e.to_string()))?;
-                store.charged += bytes;
+                    ) {
+                        observer.fail_phase("namespace index failed");
+                        return Err(invalid(error.to_string()));
+                    }
+                    store.charged += bytes;
+                }
+                store.namespaces.insert(id, namespace);
+                store.refresh_durability(id, None);
             }
-            store.namespaces.insert(id, namespace);
-            store.refresh_durability(id, None);
-        }
-        recovered_age.sort_unstable();
-        for (modified, id, key) in recovered_age {
-            store.clock += 1;
-            let tree = &mut store.namespaces.get_mut(&id).unwrap().tree;
-            tree.access_at(&key, store.clock);
-            let node = tree.node_mut(&key).unwrap();
-            node.last_used = modified;
-        }
-        if let (Some(root), Some(lock)) = (&store.config.root, &store._lock) {
+            recovered_age.sort_unstable();
+            for (modified, id, key) in recovered_age {
+                store.clock += 1;
+                let tree = &mut store.namespaces.get_mut(&id).unwrap().tree;
+                tree.access_at(&key, store.clock);
+                let node = tree.node_mut(&key).unwrap();
+                node.last_used = modified;
+            }
+            let (Some(root), Some(lock)) = (&store.config.root, &store._lock) else {
+                unreachable!();
+            };
             let pinned = lock.directory_file();
-            disk::verify_pinned_root(root, pinned)
-                .map_err(|error| step_error("verify root", root, error))?;
-            disk::bind_pool_name_at(pinned, root, &store.config.name)
-                .map_err(|error| step_error("bind pool name in", root, error))?;
+            if let Err(error) = disk::verify_pinned_root(root, pinned) {
+                observer.fail_phase("root verification failed");
+                return Err(step_error("verify root", root, error));
+            }
+            let mut bind_notices = Vec::new();
+            if let Err(error) = disk::bind_pool_name_at_collecting_notice(
+                pinned,
+                root,
+                &store.config.name,
+                &mut bind_notices,
+            ) {
+                observer.fail_phase("pool name bind failed");
+                for notice in bind_notices {
+                    observer.warn(&notice);
+                }
+                return Err(step_error("bind pool name in", root, error));
+            }
             after_bind(root);
-            disk::verify_pinned_root(root, pinned)
-                .map_err(|error| step_error("verify root", root, error))?;
+            if let Err(error) = disk::verify_pinned_root(root, pinned) {
+                observer.fail_phase("root verification failed");
+                for notice in bind_notices {
+                    observer.warn(&notice);
+                }
+                return Err(step_error("verify root", root, error));
+            }
+            observer.finish_phase(&format!("pool {}", store.config.name));
+            for notice in bind_notices {
+                observer.warn(&notice);
+            }
         }
         Ok(store)
     }
@@ -5701,7 +5888,21 @@ impl Store {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn drain_until(&mut self, deadline: Instant) -> bool {
+        let mut warnings = Vec::new();
+        let drained = self.drain_until_collecting_warnings(deadline, &mut warnings);
+        for warning in warnings {
+            eprintln!("{warning}");
+        }
+        drained
+    }
+
+    pub(crate) fn drain_until_collecting_warnings(
+        &mut self,
+        deadline: Instant,
+        warnings: &mut Vec<String>,
+    ) -> bool {
         // The pool releases proven-safe holders. A forced stop must preserve the others.
         for connection in self.sessions.keys().copied().collect::<Vec<_>>() {
             self.close_operations(connection);
@@ -5747,7 +5948,7 @@ impl Store {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        self.record_shutdown_inventory();
+        self.record_shutdown_inventory(warnings);
         complete
     }
 
@@ -5771,7 +5972,7 @@ impl Store {
         targets
     }
 
-    fn record_shutdown_inventory(&mut self) {
+    fn record_shutdown_inventory(&mut self, warnings: &mut Vec<String>) {
         let mut records = 0;
         let mut bytes = 0;
         for ns in self.namespaces.values() {
@@ -5797,12 +5998,14 @@ impl Store {
         }
         self.metrics.shutdown_unflushed = Some((records, bytes));
         if records > 0 {
-            eprintln!("selene: shutdown left {records} dirty records ({bytes} bytes)");
+            warnings.push(format!(
+                "selene: shutdown left {records} dirty records ({bytes} bytes)"
+            ));
         }
         // The NVMe device may be the reason the flush timed out.
         let path = self.local.directory().join("last-shutdown");
         if let Err(e) = crate::local::write_atomically(&path, format!("{records} {bytes}\n").as_bytes()) {
-            eprintln!("selene: could not save shutdown inventory: {e}");
+            warnings.push(format!("selene: could not save shutdown inventory: {e}"));
         }
     }
 

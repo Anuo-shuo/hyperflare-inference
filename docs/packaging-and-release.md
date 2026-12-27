@@ -22,9 +22,10 @@ releases. Each release also attaches `SHA256SUMS` covering all four archives,
 standalone installer). Each archive ships `LICENSE`, `NOTICE`,
 `THIRD_PARTY_NOTICES.md`, `licenses/`, and `third_party/`
 ([third-party notices](../THIRD_PARTY_NOTICES.md)).
-GitHub Releases exclude Debian packages (`#debian-package`), the
-[Selene manager](../selene-manager/README.md), the serving container
-(`#serving-container`), Ignition, Python, and model cores.
+GitHub Releases exclude Debian packages (`#debian-package`), the serving
+container (`#serving-container`), Ignition, Python, and model cores. Linux
+archives, Debian packages, and the serving container include `flare selene`
+(alias `flare cache-server`; see [Selene manager](../selene-manager/README.md)).
 
 ## Standalone installers and automatic updates
 
@@ -71,7 +72,8 @@ to overwrite an existing `bin/flare` entry that is not a symlink resolving
 inside the install directory.
 
 On installer-managed hosts, normal CLI invocations (and `flare-app.exe`
-launches on Windows, excluding `flare agent`, `flare update`, and `--offline`)
+launches on Windows, excluding `flare agent`, `flare selene`, `flare update`,
+and `--offline`)
 opportunistically spawn a detached background check at most once every 6 hours
 (with a 1-hour error backoff), strictly moving forward across stable
 `vMAJOR.MINOR.PATCH` releases verified against `SHA256SUMS`, ELF/PE headers,
