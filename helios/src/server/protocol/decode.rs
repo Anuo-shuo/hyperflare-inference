@@ -463,11 +463,10 @@ fn parse_responses_tool_entries(
     let mut namespaces = HashSet::new();
     for entry in entries {
         if entry["type"] == "namespace" {
-            if flag(entry, "defer_loading", false)? {
-                return Err(unsupported(
-                    "defer_loading is only supported on /v1/messages",
-                ));
-            }
+            // Responses clients (for example the Codex CLI) echo defer_loading on
+            // namespace entries. Deferred loading on Responses is driven by
+            // tool_search_output discoveries, so type-check and ignore the field.
+            let _ = flag(entry, "defer_loading", false)?;
             let namespace = field(entry, "name")?;
             if !namespaces.insert(namespace.to_owned()) {
                 return Err(format!("duplicate tool namespace {namespace:?}").into());
@@ -774,11 +773,9 @@ fn responses_messages(
     Ok((instructions, messages))
 }
 fn tool_search_tool(v: &Value) -> Result<Tool> {
-    if flag(v, "defer_loading", false)? {
-        return Err(unsupported(
-            "defer_loading is only supported on /v1/messages",
-        ));
-    }
+    // Client tool_search declarations are always registered loaded; tolerate the
+    // Messages-only defer_loading field echoed by Responses clients.
+    let _ = flag(v, "defer_loading", false)?;
     if flag(v, "strict", false)? {
         return Err(unsupported(
             "strict tool schemas are not supported on Responses tool_search tools",
@@ -855,6 +852,12 @@ fn tool(v: &Value, protocol: Protocol, namespace: Option<&str>) -> Result<Tool> 
         let inner = flag(definition, "defer_loading", false)?;
         let outer = flag(v, "defer_loading", false)?;
         inner || outer
+    } else if protocol == Protocol::Responses {
+        // Responses clients echo defer_loading on function and custom entries.
+        // Responses defers tools through tool_search_output discoveries instead
+        // of this field, so type-check and ignore it.
+        let _ = flag(definition, "defer_loading", false)?;
+        false
     } else {
         flag(definition, "defer_loading", false)?
     };

@@ -646,8 +646,8 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
 - **Responses dynamic tool loading.** `tools` accepts
   `{"type":"tool_search","execution":"client","description":...,"parameters":...}`
   to register a client `tool_search` function with `defer_loading: false` and
-  mark the request's client tool-search mode (`defer_loading: true` and
-  `strict: true` are rejected); `execution: "server"` or omitted
+  mark the request's client tool-search mode (`defer_loading` is type-checked
+  and ignored; `strict: true` is rejected); `execution: "server"` or omitted
   `execution` remains a rejected hosted server tool. Input items may include
   `{"type":"tool_search_call","call_id":"...","arguments":...}` (lowered to a
   `tool_search` assistant tool call; omitted arguments become `{}`) and
@@ -664,7 +664,11 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   argument events. Discovered tool definitions (including strict raw parameters)
   are retained alongside stored/WebSocket Responses continuations so
   `previous_response_id` turns preserve schemas, strict/custom grammars, and
-  conflict checks without re-declaring them.
+  conflict checks without re-declaring them. A client `defer_loading` field on
+  Responses namespace entries, function/custom tool definitions, or the client
+  `tool_search` declaration is type-checked and ignored (deferred loading on
+  Responses is driven only by `tool_search_output` discoveries), so clients such
+  as the Codex CLI that echo this Messages-only field no longer receive HTTP 400.
 - **Hosted tool declarations.** Unsupported hosted declarations (Messages
   `web_search`, `web_search_*`, `web_fetch`, `web_fetch_*`, `bash`, `bash_*`,
   `code_execution`, `code_execution_*`, `computer`, `computer_*`,

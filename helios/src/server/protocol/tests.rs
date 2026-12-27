@@ -5166,11 +5166,24 @@ fn responses_client_tool_search_registers_the_search_function() {
     assert!(explicit_false.request.client_tool_search);
     assert_eq!(explicit_false.request.tools.len(), 1);
 
+    // Codex CLI echoes defer_loading on its client tool_search declaration;
+    // Responses accepts and ignores the value instead of rejecting the request.
+    let ignored_true = decode(
+        Protocol::Responses,
+        json!({"input":"Hi","tools":[{
+            "type":"tool_search",
+            "execution":"client",
+            "defer_loading":true
+        }]}),
+        false,
+    )
+    .unwrap();
+    assert!(ignored_true.request.client_tool_search);
+    assert_eq!(ignored_true.request.tools.len(), 1);
+    assert_eq!(ignored_true.request.tools[0].name, "tool_search");
+    assert!(!ignored_true.request.tools[0].defer_loading);
+
     for (invalid_tool, expected_message) in [
-        (
-            json!({"type":"tool_search","execution":"client","defer_loading":true}),
-            "defer_loading is only supported on /v1/messages",
-        ),
         (
             json!({"type":"tool_search","execution":"client","defer_loading":"yes"}),
             "defer_loading must be boolean",
@@ -5212,6 +5225,55 @@ fn responses_client_tool_search_registers_the_search_function() {
             "only client function and text custom tools are supported"
         );
     }
+}
+
+#[test]
+fn responses_ignores_client_defer_loading_on_tools_and_discovered_entries() {
+    let body = json!({
+        "input": [
+            {"role":"user","content":"Find tools"},
+            {"type":"tool_search_call","call_id":"call_1","arguments":"{}"},
+            {"type":"tool_search_output","call_id":"call_1","tools":[
+                {"type":"function","name":"search_docs","description":"Search",
+                 "parameters":{"type":"object"},"defer_loading":true},
+                {"type":"namespace","name":"db","description":"Database helpers","defer_loading":true,"tools":[
+                    {"type":"function","name":"query","description":"SQL",
+                     "parameters":{"type":"object"},"defer_loading":true}
+                ]}
+            ]}
+        ],
+        "tools": [
+            {"type":"tool_search","execution":"client","defer_loading":true,"description":"Search"},
+            {"type":"function","name":"eager","description":"Eager",
+             "parameters":{"type":"object"},"defer_loading":true},
+            {"type":"namespace","name":"goal","description":"Goal helpers","defer_loading":true,"tools":[
+                {"type":"function","name":"update_goal","description":"Update",
+                 "parameters":{"type":"object"},"defer_loading":true}
+            ]}
+        ]
+    });
+    let decoded = decode(Protocol::Responses, body, false).unwrap();
+    assert!(decoded.request.client_tool_search);
+    assert_eq!(
+        decoded.request.tools.iter()
+            .map(|tool| (tool.native_name(), tool.defer_loading))
+            .collect::<Vec<_>>(),
+        vec![
+            ("tool_search".into(), false),
+            ("eager".into(), false),
+            ("goal__update_goal".into(), false),
+            ("search_docs".into(), true),
+            ("db__query".into(), true),
+        ]
+    );
+    assert_eq!(
+        decoded.request.tools[2].namespace_description.as_deref(),
+        Some("Goal helpers")
+    );
+    assert_eq!(
+        decoded.request.tools[4].namespace_description.as_deref(),
+        Some("Database helpers")
+    );
 }
 
 #[test]
