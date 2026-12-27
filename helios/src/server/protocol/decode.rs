@@ -10,7 +10,7 @@ use crate::{
     server::{inference::*, observation::ObservationOptions},
 };
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DecodeOptions {
@@ -33,6 +33,22 @@ fn optional_id(v: &Value, key: &str) -> Result<Option<String>> {
         .filter(|v| !v.is_null())
         .map(|_| field(v, key).map(str::to_owned))
         .transpose()
+}
+// Responses call ids pair tool outputs with preceding tool calls. Clients may
+// omit call_id or send a non-string value (for example Codex compaction
+// histories), so a string value is used as-is and any other value is treated
+// as absent instead of failing the request.
+fn string_call_id(v: &Value) -> Option<String> {
+    v.get("call_id").and_then(Value::as_str).map(str::to_owned)
+}
+fn resolve_call_id(v: &Value, pending: &mut VecDeque<String>) -> Option<String> {
+    if let Some(id) = string_call_id(v) {
+        if let Some(index) = pending.iter().position(|pending_id| pending_id == &id) {
+            pending.remove(index);
+        }
+        return Some(id);
+    }
+    pending.pop_front()
 }
 fn flag(v: &Value, key: &str, default: bool) -> Result<bool> {
     match v.get(key) {
@@ -552,6 +568,9 @@ fn responses_messages(
     };
     let mut messages: Vec<Message> = vec![];
     let mut pending_discovered_tools: Vec<String> = vec![];
+    // Unanswered tool call ids in input order; outputs without a string
+    // call_id are paired with the oldest entry instead of failing the request.
+    let mut pending_call_ids: VecDeque<String> = VecDeque::new();
     let mut tool_indices: HashMap<String, usize> = tools
         .iter()
         .enumerate()
@@ -592,7 +611,7 @@ fn responses_messages(
             "function_call" => (
                 Role::Assistant,
                 vec![Part::ToolCall {
-                    id: Some(field(&item, "call_id")?.into()),
+                    id: string_call_id(&item),
                     name: qualified(
                         field(&item, "name")?,
                         item.get("namespace").and_then(Value::as_str),
@@ -604,7 +623,7 @@ fn responses_messages(
             "custom_tool_call" => (
                 Role::Assistant,
                 vec![Part::ToolCall {
-                    id: Some(field(&item, "call_id")?.into()),
+                    id: string_call_id(&item),
                     name: qualified(
                         field(&item, "name")?,
                         item.get("namespace").and_then(Value::as_str),
@@ -616,14 +635,14 @@ fn responses_messages(
             "function_call_output" | "custom_tool_call_output" => (
                 Role::Tool,
                 vec![Part::ToolResult {
-                    id: Some(field(&item, "call_id")?.into()),
+                    id: resolve_call_id(&item, &mut pending_call_ids),
                     name: None,
                     content: plain_parts(&item["output"], Protocol::Responses)?,
                     is_error: flag(&item, "is_error", false)?,
                 }],
             ),
             "tool_search_call" => {
-                let call_id = field(&item, "call_id")?;
+                let call_id = string_call_id(&item);
                 let arguments = if present(&item, "arguments") {
                     arguments(&item["arguments"])?
                 } else {
@@ -632,7 +651,7 @@ fn responses_messages(
                 (
                     Role::Assistant,
                     vec![Part::ToolCall {
-                        id: Some(call_id.into()),
+                        id: call_id,
                         name: "tool_search".into(),
                         arguments,
                         arguments_source: item
@@ -643,7 +662,7 @@ fn responses_messages(
                 )
             }
             "tool_search_output" => {
-                let call_id = field(&item, "call_id")?;
+                let call_id = resolve_call_id(&item, &mut pending_call_ids);
                 let raw_tools_value = item.get("tools").filter(|v| !v.is_null());
                 let raw_discovered: &[Value] = match raw_tools_value {
                     Some(value) => value.as_array().ok_or("tools must be an array")?.as_slice(),
@@ -691,7 +710,7 @@ fn responses_messages(
                 (
                     Role::Tool,
                     vec![Part::ToolResult {
-                        id: Some(call_id.into()),
+                        id: call_id,
                         name: None,
                         content: vec![Part::Text(rendered_json)],
                         is_error: false,
@@ -755,6 +774,13 @@ fn responses_messages(
                 )));
             }
         };
+        if role == Role::Assistant {
+            for part in &parts {
+                if let Part::ToolCall { id: Some(id), .. } = part {
+                    pending_call_ids.push_back(id.clone());
+                }
+            }
+        }
         if role != Role::Tool {
             flush_pending_discovered_tools(&mut messages, &mut pending_discovered_tools);
         }

@@ -5277,6 +5277,64 @@ fn responses_ignores_client_defer_loading_on_tools_and_discovered_entries() {
 }
 
 #[test]
+fn responses_tolerates_missing_or_non_string_call_id() {
+    let body = json!({
+        "input": [
+            {"role":"user","content":"Run tools"},
+            {"type":"function_call","call_id":"c1","name":"first","arguments":"{}"},
+            {"type":"function_call","call_id":"c2","name":"second","arguments":"{}"},
+            {"type":"function_call_output","call_id":"c2","output":"two"},
+            {"type":"function_call_output","output":"one"},
+            {"type":"function_call_output","call_id":null,"output":"orphan"},
+            {"type":"function_call_output","call_id":123,"output":"numeric"},
+            {"type":"custom_tool_call","call_id":7,"name":"patch","input":"diff"},
+            {"type":"tool_search_call","arguments":"{}"},
+            {"type":"tool_search_output","tools":[
+                {"type":"function","name":"late","description":"Late","parameters":{"type":"object"}}
+            ]}
+        ],
+        "tools": [{"type":"tool_search","execution":"client"}]
+    });
+    let decoded = decode(Protocol::Responses, body, false).unwrap();
+    let Input::Conversation(messages) = &decoded.request.input else {
+        panic!("expected conversation input");
+    };
+    let calls: Vec<(Option<&str>, &str)> = messages
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .filter_map(|part| match part {
+            Part::ToolCall { id, name, .. } => Some((id.as_deref(), name.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            (Some("c1"), "first"),
+            (Some("c2"), "second"),
+            (None, "patch"),
+            (None, "tool_search"),
+        ]
+    );
+    let results: Vec<Option<&str>> = messages
+        .iter()
+        .flat_map(|message| message.parts.iter())
+        .filter_map(|part| match part {
+            Part::ToolResult { id, .. } => Some(id.as_deref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, vec![Some("c2"), Some("c1"), None, None, None]);
+    assert!(
+        decoded
+            .request
+            .tools
+            .iter()
+            .any(|tool| tool.name == "late" && tool.defer_loading)
+    );
+}
+
+#[test]
 fn responses_tool_search_outputs_append_deferred_tools_and_flush_loaded_groups() {
     let raw_tools = json!([
         {"type":"function","name":"get_weather","description":"Weather",
