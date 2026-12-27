@@ -52,7 +52,9 @@ jobs:
         with:
           version: ${{ env.SCCACHE_VERSION }}
           disable_annotations: true
-      - name: Run Helios protocol tests
+      - name: Run Helios protocol and DeepSeek frontend tests
         run: |
           cargo test --locked --release --manifest-path helios/Cargo.toml \
             --features runtime-core,server --lib protocol::tests -- --test-threads=4
+          cargo test --locked --release --manifest-path helios/Cargo.toml \
+            --features runtime-core,server --lib frontend::deepseek::tests -- --test-threads=4

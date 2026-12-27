@@ -894,7 +894,9 @@ is used as-is; a missing, null, or non-string `call_id` on
 `function_call_output` / `custom_tool_call_output` / `tool_search_output`
 pairs with the oldest unanswered preceding tool call in the same input and
 otherwise yields an unpaired tool result, while tool calls without a string
-`call_id` decode with no call id, instead of returning HTTP 400. Readable reasoning emits as `reasoning_text` with
+`call_id` decode with no call id, instead of returning HTTP 400. Unpaired or
+ID-less tool results keep their position and render without a `tool_call_id`
+on DeepSeek models instead of failing prompt encoding. Readable reasoning emits as `reasoning_text` with
 empty summary; opaque encrypted-only histories are rejected. Plaintext
 `agent_message` input items decode as user turns; `agent_message` items carrying
 `encrypted_content` are rejected.

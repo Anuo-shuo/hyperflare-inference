@@ -304,6 +304,22 @@ fn conversation(
         }
         _ => return Err(invalid("unsupported DeepSeek response_format")),
     };
+    let (converted, assistant_hints) = convert_messages(messages)?;
+    Ok((
+        Conversation {
+            messages: converted,
+            thinking_mode,
+            tools,
+            tool_choice,
+            reasoning_effort,
+            response_format,
+        },
+        assistant_hints,
+        reasoning_effort_score,
+    ))
+}
+
+fn convert_messages(messages: &[Json]) -> Result<(Vec<InputMessage>, Vec<(String, Vec<usize>)>)> {
     let mut converted = Vec::new();
     let mut assistant_hints = Vec::new();
     for message in messages {
@@ -344,12 +360,13 @@ fn conversation(
             "tool" => InputMessage::Tool {
                 content: prompt,
                 image_sources,
-                tool_call_id: Some(
-                    message["tool_call_id"]
-                        .as_str()
-                        .ok_or_else(|| invalid("tool message requires tool_call_id"))?
-                        .to_owned(),
-                ),
+                // Tool results without a string tool_call_id (for example an
+                // orphan Responses function_call_output echoed by a client)
+                // keep their position; the DeepSeek encoder accepts None.
+                tool_call_id: message
+                    .get("tool_call_id")
+                    .and_then(Json::as_str)
+                    .map(str::to_owned),
             },
             "assistant" => {
                 assistant_hints.push((
@@ -398,18 +415,7 @@ fn conversation(
             _ => return Err(invalid("unsupported DeepSeek message role")),
         });
     }
-    Ok((
-        Conversation {
-            messages: converted,
-            thinking_mode,
-            tools,
-            tool_choice,
-            reasoning_effort,
-            response_format,
-        },
-        assistant_hints,
-        reasoning_effort_score,
-    ))
+    Ok((converted, assistant_hints))
 }
 
 /// Named reasoning efforts a request may pass to either DeepSeek prompt encoder.
@@ -806,6 +812,49 @@ impl Frontend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_messages_without_tool_call_id_convert_and_render() {
+        let messages = vec![
+            serde_json::json!({"role":"user","content":"Set a goal"}),
+            serde_json::json!({
+                "role":"assistant",
+                "tool_calls":[{"id":"c1","type":"function","function":{"name":"update_goal","arguments":"{}"}}]
+            }),
+            serde_json::json!({"role":"tool","content":"paired result","tool_call_id":"c1"}),
+            serde_json::json!({"role":"tool","content":"goal objective output","name":"goal_objective"}),
+            serde_json::json!({"role":"tool","content":"null id output","tool_call_id":null}),
+            serde_json::json!({"role":"tool","content":"numeric id output","tool_call_id":123}),
+        ];
+        let ids: Vec<Option<String>> = convert_messages(&messages)
+            .unwrap()
+            .0
+            .iter()
+            .filter_map(|m| match m {
+                InputMessage::Tool { tool_call_id, .. } => Some(tool_call_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            vec![Some("c1".to_string()), None, None, None]
+        );
+
+        for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
+            let (converted, _) = convert_messages(&messages).unwrap();
+            let expected_boundaries = converted.len();
+            let conversation = Conversation {
+                messages: converted,
+                thinking_mode: false,
+                tools: Vec::new(),
+                tool_choice: ToolChoice::Auto,
+                reasoning_effort: None,
+                response_format: ResponseFormat::Text,
+            };
+            let rendered = official(encoder, &conversation, None).unwrap();
+            assert!(rendered.message_boundaries.len() >= expected_boundaries);
+        }
+    }
 
     #[test]
     fn content_accepts_case_insensitive_image_data_url_prefix() {
