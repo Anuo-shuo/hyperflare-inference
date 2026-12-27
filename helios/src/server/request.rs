@@ -296,11 +296,32 @@ fn prepare_inference_inner(
         object.insert("max_tokens".into(), limit.into());
     }
     let object = &object;
-    let structured = opts.constraint.is_some();
+    // Compaction runs unconstrained by task output grammars, so output parsing
+    // must stay in ordinary (non-structured) mode to strip reasoning tags.
+    let structured = opts.constraint.is_some() && !opts.compaction;
     if let super::inference::Input::Conversation(messages) = &request.input {
         validate_media_parts(messages, processor)?;
     }
     let (normalized, raw, options) = template_inputs(frontend, request, index)?;
+    let effective_continue = options
+        .get("continue_final_message")
+        .or_else(|| frontend.template_default("continue_final_message"));
+    let continuation = requests_continuation(effective_continue);
+    if opts.compaction {
+        let disallowed_continue = effective_continue.is_some_and(|v| {
+            !matches!(v, Value::Null | Value::Bool(false))
+                && !matches!(v, Value::String(s) if s.is_empty())
+        });
+        let effective_generation_prompt = options
+            .get("add_generation_prompt")
+            .or_else(|| frontend.template_default("add_generation_prompt"));
+        if continuation
+            || disallowed_continue
+            || effective_generation_prompt != Some(&Value::Bool(true))
+        {
+            return Err("compaction_trigger requires a new assistant generation turn".into());
+        }
+    }
     let (rendered, echo, prefix) = if let Some(raw) = raw {
         let (mut token_ids, echo, decoded_text) = match raw {
             RawPrompt::Text(text) => (frontend.encode(text, true)?, text.clone(), None),
@@ -443,11 +464,6 @@ fn prepare_inference_inner(
             | ToolChoice::Named(_)
             | ToolChoice::Allowed { required: true, .. }
     );
-    let continuation = requests_continuation(
-        options
-            .get("continue_final_message")
-            .or_else(|| frontend.template_default("continue_final_message")),
-    );
     // A call requirement constrains the wire format, not the argument schema. Keep
     // completion-time validation alone when the request cannot use a tool grammar.
     let constrain_choice = require_call
@@ -513,7 +529,16 @@ fn prepare_inference_inner(
             require_call,
             single_call: !request.parallel_tool_calls,
         };
-        Some(compiler.compile_presented_strict_tools(answer_constraint, envelope.as_ref(), &plan, output.as_mut().map(|o| &mut o.content))?)
+        Some(compiler.compile_presented_strict_tools(
+            answer_constraint,
+            envelope.as_ref(),
+            &plan,
+            if opts.compaction {
+                None
+            } else {
+                output.as_mut().map(|o| &mut o.content)
+            },
+        )?)
     } else {
         match &opts.constraint {
             Some(Constraint::JsonObject) => Some(compiler.compile_json_schema_in(
@@ -590,12 +615,20 @@ fn prepare_inference_inner(
     super::stops::TokenStops::new(stop_sequences.clone(), config.contract.vocabulary)?;
     let stop_strings = opts.stops.clone();
     super::stops::validate_strings(&stop_strings, !stop_sequences.is_empty())?;
+    let ignore_eos = opts.ignore_eos;
     if grammar.is_some() && !stop_sequences.is_empty() {
         return Err("structured output cannot be combined with custom token stops".into());
     }
     if grammar.is_some() && continuation {
         return Err("structured output cannot continue an existing assistant message".into());
     }
+    if ignore_eos && grammar.is_some() {
+        return Err("structured output cannot ignore end-of-sequence tokens".into());
+    }
+    // Compaction requests keep request controls during prompt rendering and admission
+    // validation so the prefix cache hits, while generating the handoff summary
+    // unconstrained by task output schemas or forced tool grammars.
+    let grammar = if opts.compaction { None } else { grammar };
     // Token counts, warmups, and zero-limit completions resolve sampling values but never sample.
     let no_output = count_only || (raw.is_some() && opts.output_limit == Some(0));
     let mut max_new_tokens = if no_output {
@@ -658,10 +691,6 @@ fn prepare_inference_inner(
     } else {
         None
     };
-    let ignore_eos = opts.ignore_eos;
-    if ignore_eos && grammar.is_some() {
-        return Err("structured output cannot ignore end-of-sequence tokens".into());
-    }
     let tml_guard = if grammar.is_none() && raw.is_none() {
         output
             .as_ref()
@@ -672,7 +701,7 @@ fn prepare_inference_inner(
                     .is_some_and(|t| t.kind == crate::model::contract::ToolParserKind::TmlJson)
             })
             .and_then(|out| {
-                let allow_tools = !request.tools.is_empty() && allows_any_tools;
+                let allow_tools = !opts.compaction && !request.tools.is_empty() && allows_any_tools;
                 let allow_thinking = crate::frontend::tml::thinking_enabled(frontend, &options);
                 let eos_ids: &[u32] = if ignore_eos { &[] } else { &config.eos_token_ids };
                 crate::output::tml::TmlFrameGuard::new(
