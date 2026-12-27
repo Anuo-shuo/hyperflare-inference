@@ -114,13 +114,15 @@ outside `--memory` accounting.
   defragmentation. A record whose rounded chunk sum exceeds `--memory` streams directly to NVMe
   (or refuses `OVERSIZE` without `--root`).
 - **Load-adaptive NVMe admission and `--memory` sizing.** Records enter the arena unpromoted and
-  promote on reuse (`Get` hit) or child extension. When NVMe has headroom (`< 80%` of `--nvme`),
-  DRAM overflow flushes normally to NVMe (promoted records first, then unpromoted) so first-turn
-  sessions survive short DRAM turnover; once NVMe reaches `>= 80%` capacity, unpromoted zero-hit
-  leaves shed directly in RAM with zero NVMe writes, and NVMe capacity eviction reclaims detached
-  namespaces and unpromoted records before promoted ones. Size `--memory` to retain active
-  turn-to-turn prefixes under peak load so multi-turn sessions promote before arena eviction under
-  NVMe pressure.
+  promote on reuse (`Get` hit) or child extension. When NVMe has headroom (`< 80%` of `--nvme`,
+  measured from exact logical disk lengths of disk-backed, writeback, streamed, and promoted
+  records—excluding unpromoted RAM-only records and DRAM buddy slack), DRAM overflow flushes
+  normally to NVMe (promoted records first, then unpromoted records that fit free NVMe headroom)
+  so first-turn sessions survive short DRAM turnover; once NVMe reaches `>= 80%` capacity (or
+  when an unpromoted leaf exceeds remaining free NVMe headroom), unpromoted zero-hit leaves shed
+  directly in RAM with zero NVMe writes, and NVMe capacity eviction reclaims detached namespaces
+  and unpromoted records before promoted ones. Size `--memory` to retain active turn-to-turn prefixes
+  under peak load so multi-turn sessions promote before arena eviction under NVMe pressure.
 - **GPU export staging floor.** A GPU export reserves staging for the entire export as one
   power-of-two block before pinning the source (`NO_WINDOWS` if unavailable); host-tier exports
   that do not fit stream with two `window_credits`. Size `--staging` for concurrent exports
@@ -134,10 +136,12 @@ outside `--memory` accounting.
   restore reads metadata for non-arena records in the chain, needing up to ~16 MiB of staging at
   the 2,048-record reroot depth. Normal windows and metadata reads wait for a release when
   staging is full; only a single block exceeding total staging fails `NO_WINDOWS`.
-- **Keep `--nvme` larger than `--memory`.** `--nvme` bounds rounded arena extents, padded disk
-  files, expected disk sizes of unfinished puts, and two-window staging holds of streamed puts.
-  Because DRAM eviction requires NVMe durability, a full `--nvme` budget blocks DRAM eviction
-  (`BUDGET`), and any record exceeding `--nvme` fails `OVERSIZE`.
+- **Keep `--nvme` larger than `--memory`.** `--nvme` bounds exact logical record lengths of
+  disk-backed files, active writebacks, promoted dirty records, unfinished NVMe-bound puts, and
+  two-window staging holds of streamed puts (unpromoted RAM-only records and DRAM buddy-allocator
+  slack are bounded strictly by `--memory`). Because promoting or writing back records requires
+  NVMe capacity, a full `--nvme` budget triggers NVMe eviction or blocks promoted/streamed puts
+  (`BUDGET`), and any record whose logical length exceeds `--nvme` fails `OVERSIZE`.
 - **NIC aggregate bottleneck.** Every cross-host copy passes through the manager's staging and
   data listener, so the manager host's NIC bounds aggregate cross-host bandwidth across all
   instances and ranks in both directions. Multi-process instances multiply concurrent transfers
@@ -169,8 +173,10 @@ state `4`) and shares one 270 s budget from the stop signal across claim drain a
 (leaving 30 s inside the 5-minute container grace for teardown). It drains in-flight claims,
 puts, and connected put/rank fences for up to `min(max_claim_deadline + 2 s, 240 s)` (32 s
 default), closes sessions with `SHUTDOWN`, and flushes dirty arena records in remaining time
-across up to 4 write-back workers (parent-first per independent chain, prioritizing `Message`,
-`Anchor`, root, fork, and tip rows while skipping page-only leaves). Any unfenced holder stays
+across up to 4 write-back workers (parent-first per independent chain, prioritizing promoted
+records ahead of unpromoted leaves and `Message`, `Anchor`, root, fork, and tip rows ahead of
+interior endpoints, skipping page-only leaves and unpromoted leaves that exceed free `--nvme`
+headroom so shutdown never evicts durable NVMe records). Any unfenced holder stays
 recorded for restart.
 
 **Disk layout, recovery, and faults.** `--root` holds one `<16 hex>-<32 hex>` directory per
@@ -291,10 +297,13 @@ back to the previous store snapshot on timeout. Canonical series definitions liv
 
 Non-obvious metric semantics:
 
-- `selene_nvme_reserved_bytes` (and `_peak_bytes`) tracks what `--nvme` bounds (rounded arena
-  extents, padded files, expected disk lengths of unfinished puts, and staging holds of
-  unfinished streamed puts) and excludes claim/export windows. `selene_staging_allocated_bytes`
-  tracks all staging in use (claim/export windows plus streamed-put holds) bounded by `--staging`.
+- `selene_nvme_reserved_bytes` (and `_peak_bytes`) tracks what `--nvme` bounds (exact logical
+  lengths of disk-backed files, active writebacks, promoted dirty records, and unfinished
+  NVMe-bound puts, plus staging holds of unfinished streamed puts) and excludes unpromoted
+  RAM-only records, DRAM buddy slack, and claim/export windows. `selene_arena_only_bytes`
+  remains buddy-rounded arena capacity for undurable arena-resident records, and
+  `selene_staging_allocated_bytes` tracks all staging in use (claim/export windows plus
+  streamed-put holds) bounded by `--staging`.
 - `selene_shutdown_unflushed_records` and `selene_shutdown_unflushed_bytes` (rooted managers
   only) report missing writes and arena bytes from the preceding shutdown. Startup reads and
   deletes `last-shutdown`, so the gauges are absent on first start or after a crash and `0`
