@@ -7734,3 +7734,240 @@ fn responses_turn2_tool_search_output_echo_does_not_steal_additional_tools_stric
             .is_some_and(|s| s.contains("9007199254740995"))
     );
 }
+
+#[test]
+fn responses_stateless_tool_search_output_then_additional_tools_deduplicates_and_checks_conflicts() {
+    let raw = br#"{
+        "tools": [
+            {"type": "tool_search", "execution": "client"}
+        ],
+        "input": [
+            {"type": "message", "role": "user", "content": "discover then hoist"},
+            {"type": "tool_search_call", "call_id": "c1", "arguments": "{}"},
+            {
+                "type": "tool_search_output",
+                "call_id": "c1",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "alpha",
+                        "strict": true,
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"a": {"type": "integer", "minimum": 9007199254740993}},
+                            "required": ["a"],
+                            "additionalProperties": false
+                        }
+                    },
+                    {
+                        "type": "namespace",
+                        "name": "ns",
+                        "tools": [
+                            {
+                                "type": "function",
+                                "name": "beta",
+                                "strict": true,
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {"b": {"type": "integer", "minimum": 9007199254740995}},
+                                    "required": ["b"],
+                                    "additionalProperties": false
+                                }
+                            }
+                        ]
+                    }
+                ]
+            },
+            {
+                "type": "additional_tools",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "alpha",
+                        "strict": true,
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"a": {"type": "integer", "minimum": 9007199254740993}},
+                            "required": ["a"],
+                            "additionalProperties": false
+                        }
+                    },
+                    {
+                        "type": "namespace",
+                        "name": "ns",
+                        "tools": [
+                            {
+                                "type": "function",
+                                "name": "beta",
+                                "strict": true,
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {"b": {"type": "integer", "minimum": 9007199254740995}},
+                                    "required": ["b"],
+                                    "additionalProperties": false
+                                }
+                            },
+                            {
+                                "type": "function",
+                                "name": "gamma",
+                                "strict": true,
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {"g": {"type": "integer", "minimum": 9007199254740997}},
+                                    "required": ["g"],
+                                    "additionalProperties": false
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
+    }"#;
+    let mut decoded = decode(
+        Protocol::Responses,
+        serde_json::from_slice(raw).unwrap(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        decoded
+            .request
+            .tools
+            .iter()
+            .map(|tool| (tool.native_name(), tool.defer_loading))
+            .collect::<Vec<_>>(),
+        vec![
+            ("tool_search".into(), false),
+            ("alpha".into(), true),
+            ("ns__beta".into(), true),
+            ("ns__gamma".into(), false),
+        ]
+    );
+    assert_eq!(decoded.discovered_tool_names, vec!["alpha", "ns__beta"]);
+    attach_raw_strict_tool_parameters(
+        Protocol::Responses,
+        raw,
+        &mut decoded.request.tools,
+        DecodeOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        decoded.request.tools[1]
+            .raw_parameters
+            .as_deref()
+            .is_some_and(|s| s.contains("9007199254740993"))
+    );
+    assert!(
+        decoded.request.tools[2]
+            .raw_parameters
+            .as_deref()
+            .is_some_and(|s| s.contains("9007199254740995"))
+    );
+    assert!(
+        decoded.request.tools[3]
+            .raw_parameters
+            .as_deref()
+            .is_some_and(|s| s.contains("9007199254740997"))
+    );
+
+    let conflicting_plain = json!({
+        "tools": [{"type": "tool_search", "execution": "client"}],
+        "input": [
+            {"type": "message", "role": "user", "content": "conflict"},
+            {"type": "tool_search_call", "call_id": "c1", "arguments": "{}"},
+            {
+                "type": "tool_search_output",
+                "call_id": "c1",
+                "tools": [{
+                    "type": "function",
+                    "name": "alpha",
+                    "description": "v1",
+                    "parameters": {"type": "object"}
+                }]
+            },
+            {
+                "type": "additional_tools",
+                "tools": [{
+                    "type": "function",
+                    "name": "alpha",
+                    "description": "v2",
+                    "parameters": {"type": "object"}
+                }]
+            }
+        ]
+    });
+    let error = decode(Protocol::Responses, conflicting_plain, false)
+        .err()
+        .unwrap();
+    match crate::server::http::preparation_error(error) {
+        crate::server::http::PreparationError::Http(status, message) => {
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+            assert!(
+                message.contains(
+                    "additional_tools redefines tool \"alpha\" with a conflicting definition"
+                ),
+                "{message}"
+            );
+        }
+        crate::server::http::PreparationError::Failure(failure) => {
+            panic!("expected HTTP 400, got typed failure: {failure}");
+        }
+        crate::server::http::PreparationError::PreviousResponseNotFound(id) => {
+            panic!("expected HTTP 400, got previous response not found: {id}");
+        }
+    }
+
+    let conflicting_ns = json!({
+        "tools": [{"type": "tool_search", "execution": "client"}],
+        "input": [
+            {"type": "message", "role": "user", "content": "conflict ns"},
+            {"type": "tool_search_call", "call_id": "c2", "arguments": "{}"},
+            {
+                "type": "tool_search_output",
+                "call_id": "c2",
+                "tools": [{
+                    "type": "namespace",
+                    "name": "ns",
+                    "tools": [{
+                        "type": "function",
+                        "name": "beta",
+                        "parameters": {"type": "object", "properties": {"x": {"type": "string"}}}
+                    }]
+                }]
+            },
+            {
+                "type": "additional_tools",
+                "tools": [{
+                    "type": "namespace",
+                    "name": "ns",
+                    "tools": [{
+                        "type": "function",
+                        "name": "beta",
+                        "parameters": {"type": "object", "properties": {"x": {"type": "integer"}}}
+                    }]
+                }]
+            }
+        ]
+    });
+    let error = decode(Protocol::Responses, conflicting_ns, false)
+        .err()
+        .unwrap();
+    match crate::server::http::preparation_error(error) {
+        crate::server::http::PreparationError::Http(status, message) => {
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+            assert!(
+                message.contains(
+                    "additional_tools redefines tool \"ns__beta\" with a conflicting definition"
+                ),
+                "{message}"
+            );
+        }
+        crate::server::http::PreparationError::Failure(failure) => {
+            panic!("expected HTTP 400, got typed failure: {failure}");
+        }
+        crate::server::http::PreparationError::PreviousResponseNotFound(id) => {
+            panic!("expected HTTP 400, got previous response not found: {id}");
+        }
+    }
+}

@@ -333,8 +333,9 @@ fn anthropic_messages(
     hints: &mut Vec<(usize, usize)>,
     decode_options: DecodeOptions,
     dropped_hosted_tools_count: &mut usize,
-) -> Result<Vec<Message>> {
+) -> Result<(Vec<Message>, bool)> {
     let mut messages = vec![];
+    let mut dropped_trailing_hosted_turn = false;
     if present(body, "system") {
         messages.push(Message {
             role: Role::System,
@@ -430,15 +431,17 @@ fn anthropic_messages(
             }
         }
         if dropped_hosted_block && parts.is_empty() {
+            dropped_trailing_hosted_turn = true;
             continue;
         }
+        dropped_trailing_hosted_turn = false;
         messages.push(Message {
             role,
             parts,
             phase: None,
         });
     }
-    Ok(messages)
+    Ok((messages, dropped_trailing_hosted_turn))
 }
 fn tools_conflict(existing: &Tool, candidate: &Tool) -> bool {
     existing.name != candidate.name
@@ -538,11 +541,19 @@ fn flush_pending_discovered_tools(messages: &mut Vec<Message>, pending: &mut Vec
         });
     }
 }
+fn build_tool_indices(tools: &[Tool]) -> HashMap<String, usize> {
+    let mut indices = HashMap::with_capacity(tools.len());
+    for (index, tool) in tools.iter().enumerate() {
+        indices.entry(tool.native_name()).or_insert(index);
+    }
+    indices
+}
 fn responses_messages(
     body: &Value,
     allow_empty_input: bool,
     namespaces: &mut HashSet<String>,
     tools: &mut Vec<Tool>,
+    tool_indices: &mut Option<HashMap<String, usize>>,
     prior_discovered_tools: &[Tool],
     discovered_tool_names: &mut Vec<String>,
     decode_options: DecodeOptions,
@@ -557,21 +568,8 @@ fn responses_messages(
     };
     let mut messages: Vec<Message> = vec![];
     let mut pending_discovered_tools: Vec<String> = vec![];
-    let mut tool_indices: HashMap<String, usize> = tools
-        .iter()
-        .enumerate()
-        .map(|(index, tool)| (tool.native_name(), index))
-        .collect();
-    let mut prior_by_name: HashMap<String, &Tool> = HashMap::new();
-    for tool in prior_discovered_tools {
-        prior_by_name.entry(tool.native_name()).or_insert(tool);
-    }
-    let mut loaded_so_far: HashSet<String> = tools
-        .iter()
-        .filter(|tool| !tool.defer_loading)
-        .map(Tool::native_name)
-        .chain(prior_discovered_tools.iter().map(Tool::native_name))
-        .collect();
+    let mut prior_by_name: Option<HashMap<String, &Tool>> = None;
+    let mut loaded_so_far: Option<HashSet<String>> = None;
     let items = if let Some(text) = body["input"].as_str() {
         vec![json!({"role":"user","content":text})]
     } else if allow_empty_input && !present(body, "input") {
@@ -677,31 +675,50 @@ fn responses_messages(
                     dropped_hosted_tools,
                     dropped_hosted_tools_count,
                 )?;
-                for discovered in parsed {
-                    let native_name = discovered.native_name();
-                    if let Some(&existing_index) = tool_indices.get(&native_name) {
-                        if tools_conflict(&tools[existing_index], &discovered) {
-                            return Err(format!(
-                                "tool_search_output redefines tool {native_name:?} with a conflicting definition"
-                            )
-                            .into());
+                if !parsed.is_empty() {
+                    let tool_indices =
+                        tool_indices.get_or_insert_with(|| build_tool_indices(tools));
+                    let prior_by_name = prior_by_name.get_or_insert_with(|| {
+                        let mut map = HashMap::with_capacity(prior_discovered_tools.len());
+                        for tool in prior_discovered_tools {
+                            map.entry(tool.native_name()).or_insert(tool);
                         }
-                    } else if let Some(prior) = prior_by_name.get(&native_name) {
-                        if tools_conflict(prior, &discovered) {
-                            return Err(format!(
-                                "tool_search_output redefines tool {native_name:?} with a conflicting definition"
-                            )
-                            .into());
+                        map
+                    });
+                    let loaded_so_far = loaded_so_far.get_or_insert_with(|| {
+                        tools
+                            .iter()
+                            .filter(|tool| !tool.defer_loading)
+                            .map(Tool::native_name)
+                            .chain(prior_discovered_tools.iter().map(Tool::native_name))
+                            .collect()
+                    });
+                    for discovered in parsed {
+                        let native_name = discovered.native_name();
+                        if let Some(&existing_index) = tool_indices.get(&native_name) {
+                            if tools_conflict(&tools[existing_index], &discovered) {
+                                return Err(format!(
+                                    "tool_search_output redefines tool {native_name:?} with a conflicting definition"
+                                )
+                                .into());
+                            }
+                        } else if let Some(prior) = prior_by_name.get(&native_name) {
+                            if tools_conflict(prior, &discovered) {
+                                return Err(format!(
+                                    "tool_search_output redefines tool {native_name:?} with a conflicting definition"
+                                )
+                                .into());
+                            }
+                        } else {
+                            let mut deferred = discovered.clone();
+                            deferred.defer_loading = true;
+                            tool_indices.insert(native_name.clone(), tools.len());
+                            tools.push(deferred);
+                            discovered_tool_names.push(native_name.clone());
                         }
-                    } else {
-                        let mut deferred = discovered.clone();
-                        deferred.defer_loading = true;
-                        tool_indices.insert(native_name.clone(), tools.len());
-                        tools.push(deferred);
-                        discovered_tool_names.push(native_name.clone());
-                    }
-                    if loaded_so_far.insert(native_name.clone()) {
-                        pending_discovered_tools.push(native_name);
+                        if loaded_so_far.insert(native_name.clone()) {
+                            pending_discovered_tools.push(native_name);
+                        }
                     }
                 }
                 let rendered_json = match raw_tools_value {
@@ -794,11 +811,28 @@ fn responses_messages(
                     &mut additional_client_tool_search,
                     false,
                 )?;
-                for tool in hoisted {
-                    let native_name = tool.native_name();
-                    tool_indices.entry(native_name.clone()).or_insert(tools.len());
-                    loaded_so_far.insert(native_name);
-                    tools.push(tool);
+                if !hoisted.is_empty() {
+                    let tool_indices =
+                        tool_indices.get_or_insert_with(|| build_tool_indices(tools));
+                    for tool in hoisted {
+                        let native_name = tool.native_name();
+                        if let Some(&existing_index) = tool_indices.get(&native_name)
+                            && tools[existing_index].defer_loading
+                        {
+                            if tools_conflict(&tools[existing_index], &tool) {
+                                return Err(format!(
+                                    "additional_tools redefines tool {native_name:?} with a conflicting definition"
+                                )
+                                .into());
+                            }
+                            continue;
+                        }
+                        tool_indices.entry(native_name.clone()).or_insert(tools.len());
+                        if let Some(loaded) = loaded_so_far.as_mut() {
+                            loaded.insert(native_name);
+                        }
+                        tools.push(tool);
+                    }
                 }
                 continue;
             }
@@ -1533,16 +1567,19 @@ pub(crate) fn decode_with_options_and_prior(
     let mut checkpoint_hints = Vec::new();
     let mut instructions = None;
     let mut compaction = false;
+    let mut responses_tool_indices = None;
     let input = match protocol {
         Protocol::Chat => Input::Conversation(chat_messages(&body)?),
         Protocol::Messages => {
-            let messages = anthropic_messages(
+            let (messages, dropped_trailing_hosted_turn) = anthropic_messages(
                 &body,
                 &mut checkpoint_hints,
                 decode_options,
                 &mut dropped_hosted_tools_count,
             )?;
-            if messages.last().is_some_and(|m| m.role == Role::Assistant) {
+            if !dropped_trailing_hosted_turn
+                && messages.last().is_some_and(|m| m.role == Role::Assistant)
+            {
                 options
                     .template
                     .entry("continue_final_message")
@@ -1556,6 +1593,7 @@ pub(crate) fn decode_with_options_and_prior(
                 previous_response_id.is_some(),
                 &mut namespaces,
                 &mut tools,
+                &mut responses_tool_indices,
                 prior_discovered_tools,
                 &mut discovered_tool_names,
                 decode_options,
@@ -1610,11 +1648,8 @@ pub(crate) fn decode_with_options_and_prior(
     };
     let own_tool_count = tools.len();
     if protocol == Protocol::Responses && !prior_discovered_tools.is_empty() {
-        let mut tool_indices: HashMap<String, usize> = tools
-            .iter()
-            .enumerate()
-            .map(|(index, tool)| (tool.native_name(), index))
-            .collect();
+        let tool_indices =
+            responses_tool_indices.get_or_insert_with(|| build_tool_indices(&tools));
         for tool in prior_discovered_tools {
             let native_name = tool.native_name();
             if let Some(&existing_index) = tool_indices.get(&native_name) {
@@ -1794,6 +1829,7 @@ fn scan_raw_strict_tool_entries(
     index: &mut usize,
     decode_options: DecodeOptions,
     allow_client_tool_search: bool,
+    skip_names: Option<&HashSet<String>>,
 ) -> Result<()> {
     for raw_entry in raw_tools {
         let entry = crate::grammar::strict::raw_json_object_fields(raw_entry)
@@ -1828,6 +1864,12 @@ fn scan_raw_strict_tool_entries(
                 {
                     continue;
                 }
+                if let Some(skip) = skip_names
+                    && let Some(raw_name) = raw_entry_string(&nested, "name")
+                    && skip.contains(&format!("{raw_namespace}__{raw_name}"))
+                {
+                    continue;
+                }
                 let tool = tools
                     .get_mut(*index)
                     .ok_or("strict tool count mismatch while scanning request JSON")?;
@@ -1835,6 +1877,13 @@ fn scan_raw_strict_tool_entries(
                 *index += 1;
             }
         } else {
+            if let Some(skip) = skip_names
+                && protocol == Protocol::Responses
+                && let Some(raw_name) = raw_entry_string(&entry, "name")
+                && skip.contains(&raw_name)
+            {
+                continue;
+            }
             let tool = tools
                 .get_mut(*index)
                 .ok_or("strict tool count mismatch while scanning request JSON")?;
@@ -1877,6 +1926,7 @@ pub(crate) fn attach_raw_strict_tool_parameters(
             &mut index,
             decode_options,
             true,
+            None,
         )?;
     } else if protocol != Protocol::Responses {
         return Err("failed to scan strict tool declarations from request JSON".into());
@@ -1887,6 +1937,7 @@ pub(crate) fn attach_raw_strict_tool_parameters(
             .ok_or("failed to scan input tool declarations from request JSON")?;
         let raw_items = crate::grammar::strict::raw_json_array_elements(raw_input)
             .ok_or("failed to scan input tool declarations from request JSON")?;
+        let mut seen_discovered = HashSet::new();
         for raw_item in raw_items {
             let Some(item) = crate::grammar::strict::raw_json_object_fields(raw_item) else {
                 continue;
@@ -1904,6 +1955,7 @@ pub(crate) fn attach_raw_strict_tool_parameters(
                         &mut index,
                         decode_options,
                         false,
+                        Some(&seen_discovered),
                     )?;
                 }
                 Some("tool_search_output") => {
@@ -1953,6 +2005,7 @@ pub(crate) fn attach_raw_strict_tool_parameters(
                                     continue;
                                 }
                                 attach_raw_namespace_parameters(tool, &raw_namespace, &nested)?;
+                                seen_discovered.insert(native_name);
                                 index += 1;
                             }
                         } else {
@@ -1966,6 +2019,7 @@ pub(crate) fn attach_raw_strict_tool_parameters(
                                 continue;
                             }
                             attach_raw_tool_parameters(protocol, tool, &entry)?;
+                            seen_discovered.insert(raw_name);
                             index += 1;
                         }
                     }
@@ -7096,5 +7150,244 @@ SOURCE: /[\s\S]+/
         assert!(!jinja_prepared.rendered_prompt.contains("<assistant></assistant>"));
         assert!(!jinja_prepared.rendered_prompt.contains("<user></user>"));
         assert!(jinja_prepared.prompt.grammar.is_some());
+    }
+
+    #[test]
+    fn messages_dropped_trailing_hosted_user_turn_does_not_fabricate_continue_final_message() {
+        use crate::model::contract::{ToolParser, ToolParserKind};
+
+        let decode_options = DecodeOptions {
+            drop_hosted_tools: true,
+        };
+        let template = concat!(
+            "T={{ tools | default([]) | tojson }}{% mark %}",
+            "{% for m in messages %}<{{ m.role }}>{{ m.content }}</{{ m.role }}>{% mark %}{% endfor %}<assistant>"
+        );
+        let make_jinja = || {
+            let (jinja_frontend, jinja_compiler, mut jinja_config) = renderer(
+                PromptEncoder::Jinja,
+                Some(template),
+                TemplateEncoding::Text,
+            );
+            jinja_config.contract.frontend.rejected_tokens.clear();
+            jinja_config.contract.frontend.reasoning = None;
+            jinja_config.contract.frontend.tools = Some(ToolParser {
+                kind: ToolParserKind::QwenCoder,
+                wrapping_newlines: 0,
+                tag_separator: String::new(),
+                open: String::new(),
+                close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
+            });
+            (jinja_frontend, jinja_compiler, jinja_config)
+        };
+
+        let cases = [
+            (
+                "text_plus_server_tool_use_then_hosted_user",
+                r#"{
+                    "max_tokens": 32,
+                    "tool_choice": {"type": "any"},
+                    "tools": [
+                        {"type":"web_search_20250305","name":"web_search"},
+                        {"name":"lookup","description":"Lookup record","input_schema":{
+                            "type":"object",
+                            "additionalProperties":false,
+                            "required":["id"],
+                            "properties":{"id":{"type":"integer"}}
+                        }}
+                    ],
+                    "messages": [
+                        {"role":"user","content":"Search for updates"},
+                        {"role":"assistant","content":[
+                            {"type":"text","text":"Searching..."},
+                            {"type":"server_tool_use","id":"srv_1","name":"web_search","input":{"query":"updates"}}
+                        ]},
+                        {"role":"user","content":[
+                            {"type":"web_search_tool_result","tool_use_id":"srv_1","content":[]}
+                        ]}
+                    ]
+                }"#,
+            ),
+            (
+                "thinking_plus_server_tool_use_then_hosted_user",
+                r#"{
+                    "max_tokens": 32,
+                    "tool_choice": {"type": "any"},
+                    "tools": [
+                        {"type":"web_search_20250305","name":"web_search"},
+                        {"name":"lookup","description":"Lookup record","input_schema":{
+                            "type":"object",
+                            "additionalProperties":false,
+                            "required":["id"],
+                            "properties":{"id":{"type":"integer"}}
+                        }}
+                    ],
+                    "messages": [
+                        {"role":"user","content":"Search for updates"},
+                        {"role":"assistant","content":[
+                            {"type":"thinking","thinking":"Need to search first."},
+                            {"type":"server_tool_use","id":"srv_1","name":"web_search","input":{"query":"updates"}}
+                        ]},
+                        {"role":"user","content":[
+                            {"type":"web_search_tool_result","tool_use_id":"srv_1","content":[]}
+                        ]}
+                    ]
+                }"#,
+            ),
+            (
+                "tool_use_plus_server_tool_use_then_hosted_user_and_hosted_assistant",
+                r#"{
+                    "max_tokens": 32,
+                    "tool_choice": {"type": "any"},
+                    "tools": [
+                        {"type":"web_search_20250305","name":"web_search"},
+                        {"name":"lookup","description":"Lookup record","input_schema":{
+                            "type":"object",
+                            "additionalProperties":false,
+                            "required":["id"],
+                            "properties":{"id":{"type":"integer"}}
+                        }}
+                    ],
+                    "messages": [
+                        {"role":"user","content":"Search for updates"},
+                        {"role":"assistant","content":[
+                            {"type":"tool_use","id":"call_1","name":"lookup","input":{"id":7}},
+                            {"type":"server_tool_use","id":"srv_1","name":"web_search","input":{"query":"updates"}}
+                        ]},
+                        {"role":"user","content":[
+                            {"type":"web_search_tool_result","tool_use_id":"srv_1","content":[]}
+                        ]},
+                        {"role":"assistant","content":[
+                            {"type":"server_tool_use","id":"srv_2","name":"web_search","input":{"query":"more"}}
+                        ]}
+                    ]
+                }"#,
+            ),
+        ];
+
+        for (case_name, raw) in cases {
+            let decoded = decode_with_options_and_prior(
+                Protocol::Messages,
+                serde_json::from_str(raw).unwrap(),
+                false,
+                decode_options,
+                &[],
+                None,
+            )
+            .unwrap_or_else(|error| panic!("{case_name}: decode failed: {error}"));
+            assert!(
+                !decoded
+                    .request
+                    .options
+                    .template
+                    .contains_key("continue_final_message"),
+                "{case_name}: dropping a trailing hosted-only turn must not set continue_final_message"
+            );
+            let Input::Conversation(messages) = &decoded.request.input else {
+                panic!("{case_name}: expected conversation input");
+            };
+            assert_eq!(messages.len(), 2, "{case_name}");
+            assert_eq!(messages[1].role, Role::Assistant, "{case_name}");
+
+            for (label, expect_forced_grammar, (frontend, compiler, config)) in [
+                ("deepseek_v41", true, native(PromptEncoder::DeepseekV41)),
+                ("deepseek_v4", true, native(PromptEncoder::DeepseekV4)),
+                // `native(PromptEncoder::TmlV0)` pairs the TMLv0 encoder with the DSML test
+                // contract (`renders_tool_choice() == false`), so verify prompt preparation and
+                // template options rather than DSML forced-choice grammar compilation.
+                ("tml_v0", false, native(PromptEncoder::TmlV0)),
+            ] {
+                let (_, _, options) =
+                    crate::server::request::template_inputs(&frontend, &decoded.request, 0)
+                        .unwrap();
+                assert!(
+                    options.get("continue_final_message").is_none(),
+                    "{case_name}/{label}"
+                );
+                assert_eq!(
+                    options.get("add_generation_prompt"),
+                    None,
+                    "{case_name}/{label}"
+                );
+                let prepared = crate::server::request::prepare_inference(
+                    &frontend,
+                    None,
+                    &compiler,
+                    &config,
+                    &decoded.request,
+                    0,
+                    false,
+                )
+                .unwrap_or_else(|error| {
+                    panic!("{case_name}/{label}: prepare_inference failed: {error}")
+                });
+                if expect_forced_grammar {
+                    assert!(
+                        prepared.prompt.grammar.is_some(),
+                        "{case_name}/{label}: forced tool_choice grammar must remain active"
+                    );
+                }
+            }
+
+            let (jinja_frontend, jinja_compiler, jinja_config) = make_jinja();
+            let (_, _, options) =
+                crate::server::request::template_inputs(&jinja_frontend, &decoded.request, 0)
+                    .unwrap();
+            assert!(options.get("continue_final_message").is_none(), "{case_name}");
+            assert_eq!(options.get("add_generation_prompt"), None, "{case_name}");
+            let jinja_prepared = crate::server::request::prepare_inference(
+                &jinja_frontend,
+                None,
+                &jinja_compiler,
+                &jinja_config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap_or_else(|error| {
+                panic!("{case_name}/jinja: prepare_inference failed: {error}")
+            });
+            assert!(
+                jinja_prepared.rendered_prompt.ends_with("<assistant>"),
+                "{case_name}/jinja: {}",
+                jinja_prepared.rendered_prompt
+            );
+            assert!(
+                jinja_prepared.prompt.grammar.is_some(),
+                "{case_name}/jinja: forced tool_choice grammar must remain active"
+            );
+        }
+
+        // Real assistant prefill after an earlier mid-conversation hosted drop still sets
+        // `continue_final_message = true`.
+        let prefill_after_mid_drop = json!({
+            "max_tokens": 32,
+            "messages": [
+                {"role":"user","content":"Search"},
+                {"role":"assistant","content":[
+                    {"type":"server_tool_use","id":"srv_1","name":"web_search","input":{"query":"a"}}
+                ]},
+                {"role":"user","content":[
+                    {"type":"web_search_tool_result","tool_use_id":"srv_1","content":[]}
+                ]},
+                {"role":"user","content":"Summarize"},
+                {"role":"assistant","content":"Summary: "}
+            ]
+        });
+        let decoded = decode_with_options_and_prior(
+            Protocol::Messages,
+            prefill_after_mid_drop,
+            false,
+            decode_options,
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            decoded.request.options.template.get("continue_final_message"),
+            Some(&json!(true))
+        );
     }
 }
