@@ -2984,6 +2984,7 @@ pub(crate) mod tests {
             ("mtp_adaptive_verification_alpha", json!(0.25)),
             ("scheduler_terminal_value", json!(1.0)),
             ("scheduler_checkpoint_extra_work_fraction", json!(0.1)),
+            ("prefill_servers", json!(["http://127.0.0.1:8001"])),
         ] {
             let mut bad = base_config.clone();
             bad[key] = val;

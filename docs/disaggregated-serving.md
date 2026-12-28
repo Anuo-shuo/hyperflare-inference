@@ -219,8 +219,8 @@ Monitor disaggregated health via:
 - **Explicitly rejected configurations:** Compressed pool handoff
   (`--lossless-kv-compression cpu|gpu`) and multi-host serving (`--rank`,
   `--hosts`, `--rendezvous`, or multi-host cores) are rejected during CLI and
-  core validation; diffusion-only cores reject `prefill_servers` at server
-  bootstrap.
+  core validation; diffusion-only and encode-only cores reject `prefill_servers`
+  at server bootstrap.
 - **Unimplemented scope (not implemented):** Cross-host RDMA `Put`, multi-Decode
   (`M > 1`) front-end routing, and Orbit disaggregated-group supervision
   (`designed, not implemented`; tracked in [TODO.txt](TODO.txt)).
