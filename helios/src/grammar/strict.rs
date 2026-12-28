@@ -70,6 +70,7 @@ pub(crate) fn compiles_forced_tool_choice(
 
 pub(crate) struct StrictToolSpec<'a> {
     pub name: String,
+    pub bare_alias: Option<String>,
     pub constraint: ToolConstraint<'a>,
 }
 
@@ -3045,6 +3046,9 @@ impl GrammarCompiler {
             match tool.constraint {
                 ToolConstraint::StrictSchema(schema) => {
                     constrained_names.push(tool.name.clone());
+                    if let Some(alias) = &tool.bare_alias {
+                        constrained_names.push(alias.clone());
+                    }
                     let empty = Map::new();
                     let props = schema
                         .get("properties")
@@ -3114,6 +3118,9 @@ impl GrammarCompiler {
                 }
                 ToolConstraint::CustomGrammar { syntax, source } => {
                     constrained_names.push(tool.name.clone());
+                    if let Some(alias) = &tool.bare_alias {
+                        constrained_names.push(alias.clone());
+                    }
                     let c_sub = format!("dsml_c_{t_idx}");
                     let close = ParameterClose::Dsml(*dsml_id, &param_tail);
                     let forbidden = [dsml_str.as_str()];
@@ -3380,6 +3387,9 @@ impl GrammarCompiler {
             match tool.constraint {
                 ToolConstraint::StrictSchema(schema) => {
                     constrained_names.push(tool.name.clone());
+                    if let Some(alias) = &tool.bare_alias {
+                        constrained_names.push(alias.clone());
+                    }
                     let empty = Map::new();
                     let props = schema
                         .get("properties")
@@ -3458,6 +3468,9 @@ impl GrammarCompiler {
                 }
                 ToolConstraint::CustomGrammar { syntax, source } => {
                     constrained_names.push(tool.name.clone());
+                    if let Some(alias) = &tool.bare_alias {
+                        constrained_names.push(alias.clone());
+                    }
                     let open_lit = serde_json::to_string("<parameter=input>").unwrap();
                     let pname = format!("qwen_param_{t_idx}_0");
                     let c_sub = format!("qwen_c_{t_idx}");
@@ -3797,6 +3810,14 @@ impl GrammarCompiler {
             if !all_declared.contains(&lit) {
                 all_declared.push(lit);
             }
+            if !tool.constraint.is_free()
+                && let Some(alias) = &tool.bare_alias
+            {
+                let alias_lit = serde_json::to_string(alias).unwrap();
+                if !all_declared.contains(&alias_lit) {
+                    all_declared.push(alias_lit);
+                }
+            }
         }
         if all_declared.is_empty() {
             rules.push_str("GLM_UNDECLARED_NAME: /[^<>\\s]+/\n");
@@ -4096,6 +4117,7 @@ mod tests {
             let plan = ToolGrammarPlan {
                 tools: vec![StrictToolSpec {
                     name: "weather".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::StrictSchema(&schema),
                 }],
                 syntax: Some((ToolParserKind::QwenCoder, wrapping, String::new())),
@@ -4217,6 +4239,7 @@ mod tests {
         let glm_plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "weather".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&schema),
             }],
             syntax: Some((ToolParserKind::GlmArgumentTags, 0, String::new())),
@@ -4250,6 +4273,7 @@ mod tests {
         let glm_auto = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "weather".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&schema),
             }],
             require_call: false,
@@ -4361,6 +4385,7 @@ mod tests {
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "tree".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&schema),
             }],
             syntax: Some((ToolParserKind::TmlJson, 0, String::new())),
@@ -4471,6 +4496,7 @@ mod tests {
             let plan = ToolGrammarPlan {
                 tools: vec![StrictToolSpec {
                     name: "f".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::StrictSchema(&schema),
                 }],
                 syntax: Some((kind, 0, String::new())),
@@ -5159,6 +5185,7 @@ mod tests {
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "lookup".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&schema),
             }],
             syntax: Some((ToolParserKind::QwenCoder, 0, String::new())),
@@ -5193,6 +5220,7 @@ mod tests {
         let shared = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "f".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&dag),
             }],
             ..plan
@@ -5245,6 +5273,7 @@ mod tests {
             let plan = ToolGrammarPlan {
                 tools: vec![StrictToolSpec {
                     name: "f".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::StrictSchema(&schema),
                 }],
                 syntax: None,
@@ -5298,6 +5327,7 @@ mod tests {
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "free".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::Free,
             }],
             syntax: Some((ToolParserKind::QwenCoder, 0, String::new())),
@@ -5426,6 +5456,7 @@ mod tests {
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "weather".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&schema),
             }],
             syntax: Some((ToolParserKind::QwenCoder, 0, String::new())),
@@ -5499,6 +5530,7 @@ mod tests {
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "weather".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&schema),
             }],
             syntax: Some((ToolParserKind::QwenCoder, 1, String::new())),
@@ -5558,6 +5590,7 @@ mod tests {
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "weather".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&schema),
             }],
             syntax: Some((ToolParserKind::QwenCoder, 0, String::new())),
@@ -5641,6 +5674,7 @@ mod tests {
         ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "weather".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(schema),
             }],
             syntax: Some((
@@ -5870,6 +5904,7 @@ mod tests {
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "weather".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&schema),
             }],
             syntax: Some((ToolParserKind::QwenCoder, 0, String::new())),
@@ -6020,10 +6055,12 @@ mod tests {
             tools: vec![
                 StrictToolSpec {
                     name: "weather".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::StrictSchema(&zero_schema),
                 },
                 StrictToolSpec {
                     name: "lookup".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::StrictSchema(&city_schema),
                 },
             ],
@@ -6185,6 +6222,7 @@ mod tests {
             let p = ToolGrammarPlan {
                 tools: vec![StrictToolSpec {
                     name: "audit".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::StrictSchema(&big_schema),
                 }],
                 syntax: Some((kind, 0, String::new())),
@@ -6276,6 +6314,7 @@ mod tests {
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "audit".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&big_schema),
             }],
             syntax: Some((ToolParserKind::TmlJson, 0, String::new())),
@@ -6364,10 +6403,12 @@ mod tests {
             tools: vec![
                 StrictToolSpec {
                     name: "weather".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::StrictSchema(&zero_schema),
                 },
                 StrictToolSpec {
                     name: "free".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::Free,
                 },
             ],
@@ -6522,10 +6563,12 @@ mod tests {
             tools: vec![
                 StrictToolSpec {
                     name: "free".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::Free,
                 },
                 StrictToolSpec {
                     name: "weather".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::StrictSchema(&schema),
                 },
             ],
@@ -6758,6 +6801,7 @@ mod tests {
             let plan = ToolGrammarPlan {
                 tools: vec![StrictToolSpec {
                     name: "weather".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::StrictSchema(&schema),
                 }],
                 syntax: Some((case.kind, 0, case.separator.into())),
@@ -6856,6 +6900,7 @@ mod tests {
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "note".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&schema),
             }],
             syntax: Some((ToolParserKind::Dsml, 0, " ".into())),
@@ -7025,6 +7070,7 @@ mod tests {
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "plan_local_code_search".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&schema),
             }],
             syntax: Some((ToolParserKind::Dsml, 0, " ".into())),
@@ -7262,10 +7308,12 @@ eof_line: \"*** End of File\" LF
                 tools: vec![
                     StrictToolSpec {
                         name: "exec_command".into(),
+                        bare_alias: None,
                         constraint: ToolConstraint::Free,
                     },
                     StrictToolSpec {
                         name: "apply_patch".into(),
+                        bare_alias: None,
                         constraint: ToolConstraint::CustomGrammar {
                             syntax: "lark",
                             source: APPLY_PATCH_LARK,
@@ -7273,6 +7321,7 @@ eof_line: \"*** End of File\" LF
                     },
                     StrictToolSpec {
                         name: "record_id".into(),
+                        bare_alias: None,
                         constraint: ToolConstraint::CustomGrammar {
                             syntax: "regex",
                             source: "^ID-[0-9]+$",
@@ -7349,6 +7398,7 @@ eof_line: \"*** End of File\" LF
             let wild_plan = ToolGrammarPlan {
                 tools: vec![StrictToolSpec {
                     name: "raw_edit".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::CustomGrammar {
                         syntax: "regex",
                         source: "(?s:.*)",
@@ -7410,10 +7460,12 @@ eof_line: \"*** End of File\" LF
                 tools: vec![
                     StrictToolSpec {
                         name: "exec_command".into(),
+                        bare_alias: None,
                         constraint: ToolConstraint::Free,
                     },
                     StrictToolSpec {
                         name: "apply_patch".into(),
+                        bare_alias: None,
                         constraint: ToolConstraint::CustomGrammar {
                             syntax: "lark",
                             source: APPLY_PATCH_LARK,
@@ -7421,6 +7473,7 @@ eof_line: \"*** End of File\" LF
                     },
                     StrictToolSpec {
                         name: "record_id".into(),
+                        bare_alias: None,
                         constraint: ToolConstraint::CustomGrammar {
                             syntax: "regex",
                             source: "^ID-[0-9]+$",
@@ -7541,10 +7594,12 @@ eof_line: \"*** End of File\" LF
                 tools: vec![
                     StrictToolSpec {
                         name: "exec_command".into(),
+                        bare_alias: None,
                         constraint: ToolConstraint::Free,
                     },
                     StrictToolSpec {
                         name: "apply_patch".into(),
+                        bare_alias: None,
                         constraint: ToolConstraint::CustomGrammar {
                             syntax: "lark",
                             source: APPLY_PATCH_LARK,
@@ -7552,6 +7607,7 @@ eof_line: \"*** End of File\" LF
                     },
                     StrictToolSpec {
                         name: "record_id".into(),
+                        bare_alias: None,
                         constraint: ToolConstraint::CustomGrammar {
                             syntax: "regex",
                             source: "ID-[0-9]+",
@@ -7646,6 +7702,7 @@ eof_line: \"*** End of File\" LF
             let plan = ToolGrammarPlan {
                 tools: vec![StrictToolSpec {
                     name: "sql_query".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::CustomGrammar {
                         syntax: "regex",
                         source: r#"^SELECT "[a-z]+" FROM [a-z]+\nWHERE id=[0-9]+$"#,
@@ -7715,6 +7772,7 @@ eof_line: \"*** End of File\" LF
             let bad_name_plan = ToolGrammarPlan {
                 tools: vec![StrictToolSpec {
                     name: "bad\"name".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::CustomGrammar {
                         syntax: "regex",
                         source: "ok",
@@ -7820,10 +7878,12 @@ eof_line: \"*** End of File\" LF
                 tools: vec![
                     StrictToolSpec {
                         name: "get_weather".into(),
+                        bare_alias: None,
                         constraint: ToolConstraint::StrictSchema(&schema),
                     },
                     StrictToolSpec {
                         name: "record_id".into(),
+                        bare_alias: None,
                         constraint: ToolConstraint::CustomGrammar {
                             syntax: "lark",
                             source: "start: \"ID-\" /[0-9]+/",
@@ -7898,6 +7958,7 @@ eof_line: \"*** End of File\" LF
         let glm_plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "get_weather".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&schema),
             }],
             syntax: Some((ToolParserKind::GlmArgumentTags, 0, String::new())),
@@ -8048,6 +8109,7 @@ eof_line: \"*** End of File\" LF
             let plan = ToolGrammarPlan {
                 tools: vec![StrictToolSpec {
                     name: "weather".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::StrictSchema(&schema),
                 }],
                 syntax: Some((ToolParserKind::DelimitedArgsJson, 0, String::new())),
@@ -8144,6 +8206,7 @@ SOURCE: /[\s\S]+/
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: tool.into(),
+                bare_alias: None,
                 constraint: ToolConstraint::CustomGrammar { syntax, source },
             }],
             syntax: Some((ToolParserKind::Dsml, 0, sep.into())),
@@ -8188,6 +8251,7 @@ SOURCE: /[\s\S]+/
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: tool.into(),
+                bare_alias: None,
                 constraint: ToolConstraint::CustomGrammar { syntax, source },
             }],
             syntax: Some((ToolParserKind::QwenCoder, wrapping, String::new())),
@@ -8231,6 +8295,7 @@ SOURCE: /[\s\S]+/
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: tool.into(),
+                bare_alias: None,
                 constraint: ToolConstraint::CustomGrammar { syntax, source },
             }],
             syntax: Some((ToolParserKind::GlmArgumentTags, 0, String::new())),
@@ -9469,5 +9534,168 @@ SOURCE: /[\s\S]+/
             !accepts_wire_bytes(&compiler, &env, &plan, &qwen_wire(0, "exec", "bbb")),
             "hyphenated identifier grammar must reject non-matching input"
         );
+    }
+
+    #[test]
+    fn namespaced_strict_and_custom_tools_exclude_bare_alias_under_auto() {
+        let compiler =
+            GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let strict_schema = json!({
+            "type": "object",
+            "properties": {
+                "input": {"type": "string", "pattern": "^ok[0-9]+$"}
+            },
+            "required": ["input"],
+            "additionalProperties": false
+        });
+        let custom_regex = "^ok[0-9]+$";
+
+        // 1. QwenCoder: both StrictSchema and CustomGrammar under allow_undeclared = true.
+        for constraint in [
+            ToolConstraint::StrictSchema(&strict_schema),
+            ToolConstraint::CustomGrammar {
+                syntax: "regex",
+                source: custom_regex,
+            },
+        ] {
+            let (_, env, mut plan) =
+                qwen_custom_setup(0, "db__lookup", "regex", custom_regex, true, false, false);
+            plan.tools[0].bare_alias = Some("lookup".into());
+            plan.tools[0].constraint = constraint;
+            assert!(
+                accepts_wire_bytes(&compiler, &env, &plan, &qwen_wire(0, "db__lookup", "ok42")),
+                "canonical namespaced Qwen call with valid arg must be accepted"
+            );
+            assert!(
+                !accepts_wire_bytes(&compiler, &env, &plan, &qwen_wire(0, "db__lookup", "bad")),
+                "canonical namespaced Qwen call with invalid arg must be rejected"
+            );
+            assert!(
+                !accepts_wire_bytes(&compiler, &env, &plan, &qwen_wire(0, "lookup", "ok42")),
+                "bare alias of constrained namespaced Qwen tool must be rejected even with valid arg"
+            );
+            assert!(
+                !accepts_wire_bytes(&compiler, &env, &plan, &qwen_wire(0, "lookup", "bad")),
+                "bare alias of constrained namespaced Qwen tool must not slip through qwen_other_name"
+            );
+            assert!(
+                accepts_wire_bytes(&compiler, &env, &plan, &qwen_wire(0, "other", "anything")),
+                "unrelated undeclared Qwen tool must remain accepted under allow_undeclared"
+            );
+        }
+
+        // 2. GlmArgumentTags: both StrictSchema and CustomGrammar under allow_undeclared = true.
+        for constraint in [
+            ToolConstraint::StrictSchema(&strict_schema),
+            ToolConstraint::CustomGrammar {
+                syntax: "regex",
+                source: custom_regex,
+            },
+        ] {
+            let (_, env, mut plan) =
+                glm_custom_setup("db__lookup", "regex", custom_regex, true, false, false);
+            plan.tools[0].bare_alias = Some("lookup".into());
+            plan.tools[0].constraint = constraint;
+            assert!(
+                accepts_wire_bytes(&compiler, &env, &plan, &glm_wire("db__lookup", "ok42")),
+                "canonical namespaced GLM call with valid arg must be accepted"
+            );
+            assert!(
+                !accepts_wire_bytes(&compiler, &env, &plan, &glm_wire("db__lookup", "bad")),
+                "canonical namespaced GLM call with invalid arg must be rejected"
+            );
+            assert!(
+                !accepts_wire_bytes(&compiler, &env, &plan, &glm_wire("lookup", "ok42")),
+                "bare alias of constrained namespaced GLM tool must be rejected even with valid arg"
+            );
+            assert!(
+                !accepts_wire_bytes(&compiler, &env, &plan, &glm_wire("lookup", "bad")),
+                "bare alias of constrained namespaced GLM tool must not slip through GLM_UNDECLARED_NAME"
+            );
+            assert!(
+                accepts_wire_bytes(&compiler, &env, &plan, &glm_wire("other", "anything")),
+                "unrelated undeclared GLM tool must remain accepted under allow_undeclared"
+            );
+        }
+
+        // 3. DSML: both StrictSchema and CustomGrammar under allow_undeclared = true.
+        let dsml_tokenizer = byte_tokenizer_with_special(&["｜DSML｜"]);
+        let dsml_id = dsml_tokenizer.token_to_id("｜DSML｜").unwrap();
+        let dsml_compiler =
+            GrammarCompiler::new(&dsml_tokenizer, 320, &[256, 257], &[]).unwrap();
+        for constraint in [
+            ToolConstraint::StrictSchema(&strict_schema),
+            ToolConstraint::CustomGrammar {
+                syntax: "regex",
+                source: custom_regex,
+            },
+        ] {
+            let (_, env, mut plan) = dsml_custom_setup(
+                dsml_id,
+                "",
+                "db__lookup",
+                "regex",
+                custom_regex,
+                false,
+                true,
+            );
+            plan.tools[0].bare_alias = Some("lookup".into());
+            plan.tools[0].constraint = constraint;
+            assert!(
+                accepts_dsml_wire(
+                    &dsml_compiler,
+                    &env,
+                    &plan,
+                    &dsml_wire("", "db__lookup", "ok42"),
+                    dsml_id,
+                    None
+                ),
+                "canonical namespaced DSML call with valid arg must be accepted"
+            );
+            assert!(
+                !accepts_dsml_wire(
+                    &dsml_compiler,
+                    &env,
+                    &plan,
+                    &dsml_wire("", "db__lookup", "bad"),
+                    dsml_id,
+                    None
+                ),
+                "canonical namespaced DSML call with invalid arg must be rejected"
+            );
+            assert!(
+                !accepts_dsml_wire(
+                    &dsml_compiler,
+                    &env,
+                    &plan,
+                    &dsml_wire("", "lookup", "ok42"),
+                    dsml_id,
+                    None
+                ),
+                "bare alias of constrained namespaced DSML tool must be rejected even with valid arg"
+            );
+            assert!(
+                !accepts_dsml_wire(
+                    &dsml_compiler,
+                    &env,
+                    &plan,
+                    &dsml_wire("", "lookup", "bad"),
+                    dsml_id,
+                    None
+                ),
+                "bare alias of constrained namespaced DSML tool must not slip through dsml_other_name"
+            );
+            assert!(
+                accepts_dsml_wire(
+                    &dsml_compiler,
+                    &env,
+                    &plan,
+                    &dsml_wire("", "other", "anything"),
+                    dsml_id,
+                    None
+                ),
+                "unrelated undeclared DSML tool must remain accepted under allow_undeclared"
+            );
+        }
     }
 }
