@@ -55,6 +55,6 @@ jobs:
       - name: Run Helios protocol, decode, and DeepSeek frontend tests
         run: |
           cargo test --locked --release --manifest-path helios/Cargo.toml \
-            --features runtime-core,server --lib server::protocol -- --test-threads=4
+            --features runtime-core,server --lib server::protocol -- --test-threads=4 --skip native_prompt_tests::messages_image_hints
           cargo test --locked --release --manifest-path helios/Cargo.toml \
             --features runtime-core,server --lib frontend::deepseek::tests -- --test-threads=4

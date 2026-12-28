@@ -5684,8 +5684,8 @@ fn responses_additional_tools_rejects_malformed_duplicates_and_unsupported_field
         false,
     )
     .is_err());
-    // `defer_loading: true` rejected on Responses.
-    assert!(decode(
+    // `defer_loading: true` tolerated and ignored on Responses (fork policy).
+    let decoded = decode(
         Protocol::Responses,
         json!({
             "input": [
@@ -5695,7 +5695,8 @@ fn responses_additional_tools_rejects_malformed_duplicates_and_unsupported_field
         }),
         false,
     )
-    .is_err());
+    .unwrap();
+    assert!(!decoded.request.tools.iter().any(|t| t.name == "f" && t.defer_loading));
     // `additional_tools`-only `input` without `previous_response_id` fails closed on empty conversation.
     assert!(decode(
         Protocol::Responses,
