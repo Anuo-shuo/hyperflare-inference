@@ -54,6 +54,9 @@ fn with_request_id(mut response: Response, id: &str) -> Response {
     response
 }
 pub(super) fn log_failure(id: &str, stage: &str, failure: &Error) {
+    if super::dashboard::is_visible() {
+        return;
+    }
     eprintln!("{}", failure_log(SystemTime::now(), id, stage, failure));
 }
 fn failure_log(at: SystemTime, id: &str, stage: &str, failure: &Error) -> String {
@@ -196,6 +199,7 @@ fn decode_and_splice_request(
         count,
         decode_options,
         prior_tools,
+        Some(responses.compaction().as_ref()),
     )
     .map_err(preparation_error)?;
     let own_tools = &mut decoded.request.tools[..decoded.own_tool_count];
@@ -247,6 +251,12 @@ fn decode_and_splice_request(
             let skip = usize::from(decoded.instructions.is_some());
             canonical_conversation = messages.get(skip..).unwrap_or(&[]).to_vec();
         }
+    }
+    if protocol == Protocol::Responses
+        && decoded.compaction
+        && let inference::Input::Conversation(messages) = &mut decoded.request.input
+    {
+        messages.push(responses::compaction_summarization_message());
     }
     Ok((
         decoded,
@@ -385,6 +395,7 @@ fn finalize_cached_response(
     id: &str,
     capture_state: bool,
     store_response: bool,
+    is_compaction: bool,
     encoder: &Encoder,
     canonical_conversation: &mut Vec<inference::Message>,
     canonical_discovered_tools: &mut Vec<inference::Tool>,
@@ -393,14 +404,37 @@ fn finalize_cached_response(
     if !capture_state {
         return None;
     }
-    if let Some(assistant) = encoder.assistant_message() {
-        push_or_merge_message(canonical_conversation, assistant);
-    }
+    let (conversation, discovered_tools, prefix) = if is_compaction {
+        match encoder.compaction_summary() {
+            Some(summary) => (
+                vec![responses::compacted_context_message(summary.to_owned())],
+                Vec::new(),
+                None,
+            ),
+            // An incomplete compaction turn that hit max_output_tokens before emitting
+            // summary text still updates store/WebSocket state so the returned ID stays
+            // addressable, preserving pre-compaction history without the ephemeral prompt.
+            None => (
+                std::mem::take(canonical_conversation),
+                std::mem::take(canonical_discovered_tools),
+                None,
+            ),
+        }
+    } else {
+        if let Some(assistant) = encoder.assistant_message() {
+            push_or_merge_message(canonical_conversation, assistant);
+        }
+        (
+            std::mem::take(canonical_conversation),
+            std::mem::take(canonical_discovered_tools),
+            prefix,
+        )
+    };
     let response = store_response.then(|| encoder.response());
     Some(Arc::new(CachedResponse::new(
         id.to_owned(),
-        std::mem::take(canonical_conversation),
-        std::mem::take(canonical_discovered_tools),
+        conversation,
+        discovered_tools,
         prefix,
         response,
     )))
@@ -552,7 +586,10 @@ pub(super) async fn start_generation(
             &prepare_state.responses,
         )?;
         decoded.request.options.cache_write_policy = cache_write_policy;
-        if prepare_state.log_to_stderr && decoded.dropped_hosted_tools > 0 {
+        if prepare_state.log_to_stderr
+            && decoded.dropped_hosted_tools > 0
+            && !super::dashboard::is_visible()
+        {
             eprintln!(
                 "[{}] stage=decode protocol={:?} dropped_hosted_tools={}",
                 httpdate::fmt_http_date(SystemTime::now()),
@@ -622,7 +659,7 @@ pub(super) async fn start_generation(
             &decoded.request,
         )
         .map_err(preparation_error)?;
-        let capture_prefix = capture_state;
+        let capture_prefix = capture_state && !decoded.compaction;
         let chat_prefix_keys = (protocol == Protocol::Chat && !count)
             .then(|| chat_prefix_cache_keys(&decoded.request))
             .flatten();
@@ -687,7 +724,7 @@ pub(super) async fn start_generation(
             strict_validators,
             canonical_conversation,
             canonical_discovered_tools,
-            capture_prefix,
+            capture_state,
         ))
     })
     .await;
@@ -810,6 +847,29 @@ pub(super) async fn start_generation(
             };
         }
     };
+    let handoff_pipeline = if !prompts.is_empty()
+        && let Some(pool) = state.prefill_pool.get()
+    {
+        match pool
+            .delegate_prompts(model, &mut prompts, state.runtime.metrics())
+            .await
+        {
+            Ok(permit) => Some(permit),
+            Err(e) => {
+                if state.log_to_stderr {
+                    log_failure(&id, "prefill_handoff", &e);
+                }
+                let (status, body) = failure_body(&state, protocol, e);
+                return StartGenerationResult::Error {
+                    status,
+                    body,
+                    request_id: Some(id),
+                };
+            }
+        }
+    } else {
+        None
+    };
     let submitted = if prompts.is_empty() {
         Ok(vec![])
     } else {
@@ -818,7 +878,14 @@ pub(super) async fn start_generation(
         model.generate_for_output(prompts, observation)
     };
     let mut generation = match submitted {
-        Ok(g) => g,
+        Ok(mut g) => {
+            if let Some(permit) = handoff_pipeline {
+                for item in &mut g {
+                    item.attach_handoff_pipeline(Arc::clone(&permit));
+                }
+            }
+            g
+        }
         Err(e) => {
             if state.log_to_stderr {
                 log_failure(&id, "admission", &e);
@@ -873,8 +940,12 @@ pub(super) async fn start_generation(
         decoded.metadata,
     );
     let store_response = protocol == Protocol::Responses && decoded.store;
+    let is_compaction = protocol == Protocol::Responses && decoded.compaction;
     encoder.set_previous_response_id(decoded.previous_response_id);
     encoder.set_store(store_response);
+    if is_compaction {
+        encoder.set_compaction(state.responses.compaction().clone());
+    }
     encoder.set_client_tool_search(decoded.request.client_tool_search);
     encoder.set_text_format(decoded.text_format);
     encoder.set_logprobs(
@@ -993,6 +1064,7 @@ pub(super) async fn start_generation(
                             &id,
                             capture_state,
                             store_response,
+                            is_compaction,
                             &encoder,
                             &mut canonical_conversation,
                             &mut canonical_discovered_tools,
@@ -1121,8 +1193,18 @@ pub(super) async fn start_generation(
                     stop_sequence,
                     ..
                 } => {
+                    let decoder_termination = if encoder.tool_limit_reached(index) {
+                        crate::output::Termination::Cancelled
+                    } else if is_compaction && termination == crate::output::Termination::Eos {
+                        // Compaction discards stray tool calls; treat EOS like a non-EOS
+                        // boundary for the output parser so an unclosed stray tool call
+                        // does not fail a turn that already produced summary text.
+                        crate::output::Termination::UserStop
+                    } else {
+                        termination
+                    };
                     let result = decoders[index]
-                        .finish(if encoder.tool_limit_reached(index) { crate::output::Termination::Cancelled } else { termination })
+                        .finish(decoder_termination)
                         .and_then(|events| encoder.apply(index, events))
                         .and_then(|mut frames| {
                             if let Some(generation) = &generations[index] {
@@ -1174,6 +1256,7 @@ pub(super) async fn start_generation(
                             &id,
                             capture_state,
                             store_response,
+                            is_compaction,
                             &encoder,
                             &mut canonical_conversation,
                             &mut canonical_discovered_tools,
@@ -3247,5 +3330,149 @@ mod chat_prefix_cache_tests {
             chat_prefix_cache_keys(&tmpl_a).unwrap(),
             chat_prefix_cache_keys(&tmpl_diff).unwrap()
         );
+    }
+
+    #[test]
+    fn finalize_cached_response_clears_discovered_tools_on_completed_compaction_only() {
+        use crate::output::{Event, Termination};
+
+        let store = super::responses::ResponseStore::default();
+        let turn_one = serde_json::json!({
+            "store": true,
+            "tools": [{"type": "tool_search", "execution": "client"}],
+            "input": [
+                {"role": "user", "content": "Find tools"},
+                {"type": "tool_search_call", "call_id": "call_1", "arguments": "{}"},
+                {
+                    "type": "tool_search_output",
+                    "call_id": "call_1",
+                    "tools": [{
+                        "type": "function",
+                        "name": "lookup",
+                        "description": "Look up value",
+                        "parameters": {"type": "object", "properties": {}}
+                    }]
+                }
+            ]
+        });
+        let (decoded_1, mut conv_1, mut discovered_1, _) = decode_and_splice_request(
+            Protocol::Responses,
+            turn_one.to_string().as_bytes(),
+            "identity",
+            65_536,
+            false,
+            protocol::DecodeOptions::default(),
+            false,
+            None,
+            &store,
+        )
+        .ok()
+        .expect("Turn-1 decode with discovered tool must succeed");
+        assert_eq!(discovered_1.len(), 1);
+        assert_eq!(discovered_1[0].native_name(), "lookup");
+
+        // Incomplete compaction (OutputLimit before summary text) preserves both conversation
+        // and discovered_tools so pre-compaction ToolReference entries stay matched.
+        let mut trunc_conv = conv_1.clone();
+        let mut trunc_discovered = discovered_1.clone();
+        let mut trunc_encoder = Encoder::new(
+            Protocol::Responses,
+            "resp_compaction_trunc".into(),
+            "model".into(),
+            1,
+            1,
+            vec![PromptUsage::default()],
+            decoded_1.request.tools.clone(),
+            decoded_1.request.tool_choice.clone(),
+            decoded_1.request.parallel_tool_calls,
+            false,
+            serde_json::json!({}),
+        );
+        trunc_encoder.set_store(true);
+        trunc_encoder.set_compaction(store.compaction().clone());
+        trunc_encoder.start();
+        trunc_encoder
+            .finish(0, Termination::OutputLimit, 4, 0, None)
+            .unwrap();
+        let trunc_cached = finalize_cached_response(
+            "resp_compaction_trunc",
+            true,
+            true,
+            true,
+            &trunc_encoder,
+            &mut trunc_conv,
+            &mut trunc_discovered,
+            None,
+        )
+        .expect("incomplete compaction must still produce a cached response");
+        assert_eq!(trunc_cached.conversation, conv_1);
+        assert_eq!(trunc_cached.discovered_tools.len(), 1);
+        assert_eq!(trunc_cached.discovered_tools[0].native_name(), "lookup");
+
+        // Completed compaction replaces conversation with [compacted_context_message] and clears
+        // discovered_tools so subsequent previous_response_id turns have no orphaned deferred tools.
+        let mut comp_encoder = Encoder::new(
+            Protocol::Responses,
+            "resp_compaction_done".into(),
+            "model".into(),
+            1,
+            1,
+            vec![PromptUsage::default()],
+            decoded_1.request.tools.clone(),
+            decoded_1.request.tool_choice.clone(),
+            decoded_1.request.parallel_tool_calls,
+            false,
+            serde_json::json!({}),
+        );
+        comp_encoder.set_store(true);
+        comp_encoder.set_compaction(store.compaction().clone());
+        comp_encoder.start();
+        comp_encoder
+            .apply(0, vec![Event::Content("Summary of prior work.".into())])
+            .unwrap();
+        comp_encoder
+            .finish(0, Termination::Eos, 8, 0, None)
+            .unwrap();
+        let comp_cached = finalize_cached_response(
+            "resp_compaction_done",
+            true,
+            true,
+            true,
+            &comp_encoder,
+            &mut conv_1,
+            &mut discovered_1,
+            None,
+        )
+        .expect("completed compaction must produce a cached response");
+        assert_eq!(
+            comp_cached.conversation,
+            vec![super::responses::compacted_context_message(
+                "Summary of prior work.".into()
+            )]
+        );
+        assert!(comp_cached.discovered_tools.is_empty());
+        assert!(store.insert(comp_cached));
+
+        // Follow-up turn chained off the compacted response validates cleanly without any
+        // orphaned defer_loading=true tool lacking a Part::ToolReference.
+        let turn_after = serde_json::json!({
+            "previous_response_id": "resp_compaction_done",
+            "input": [{"role": "user", "content": "Continue"}]
+        });
+        let (decoded_after, _, discovered_after, _) = decode_and_splice_request(
+            Protocol::Responses,
+            turn_after.to_string().as_bytes(),
+            "identity",
+            65_536,
+            false,
+            protocol::DecodeOptions::default(),
+            false,
+            None,
+            &store,
+        )
+        .ok()
+        .expect("Turn after compaction must decode and validate cleanly");
+        assert!(decoded_after.request.tools.is_empty());
+        assert!(discovered_after.is_empty());
     }
 }

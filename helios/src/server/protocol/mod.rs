@@ -10,9 +10,10 @@ mod decode;
 pub(in crate::server) mod decisions;
 mod encode;
 use super::{inference, observation::ObservationOptions};
+#[cfg(test)]
+pub(super) use decode::decode_with_compaction;
 pub(super) use decode::{
-    DecodeOptions, attach_raw_strict_tool_parameters,
-    decode, decode_with_options_and_prior,
+    DecodeOptions, attach_raw_strict_tool_parameters, decode, decode_with_options_and_prior,
 };
 #[cfg(test)]
 pub(super) use decode::test_native;
@@ -88,6 +89,7 @@ pub(super) struct Decoded {
     pub previous_response_id: Option<String>,
     pub store: bool,
     pub generate: bool,
+    pub compaction: bool,
     pub instructions: Option<String>,
     pub dropped_hosted_tools: usize,
 }

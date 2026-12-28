@@ -383,6 +383,8 @@ pub(super) fn part(
         slot: row.then_some(StateSlotId(9)),
         pages: dest.iter().map(|p| PageId(*p)).collect(),
         candidate,
+        consume_ephemeral: false,
+        direct_history: None,
     }
 }
 
@@ -1860,6 +1862,8 @@ pub(super) fn host_put(parent: Option<PrefixKey>) -> crate::pool::PutRequest {
             page_bytes: PAGE as usize,
             row_bytes: ROW as usize,
         })),
+        handoff_lease_ms: 0,
+        ephemeral: false,
     }
 }
 
@@ -2775,6 +2779,7 @@ fn multi_process_packed_put_and_export_merge_rank_offers_and_scatter_shared_wind
         row_bytes: 4096,
         keys: vec![k_put],
         releases: crate::pool::Releases::default(),
+        packed_reader: Default::default(),
     };
     engine.start_put(
         now,
@@ -2793,6 +2798,8 @@ fn multi_process_packed_put_and_export_merge_rank_offers_and_scatter_shared_wind
             row: true,
             packed: None,
             source: PutSource::Host(Box::new(PinPutBytes(put_pin))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
     );
     // Engine must hold PutBegin until rank 1 replies to Msg::PackedQuery.
@@ -2974,6 +2981,7 @@ fn multi_process_packed_put_and_export_merge_rank_offers_and_scatter_shared_wind
         row_bytes: 4096,
         keys: vec![k_put],
         releases: crate::pool::Releases::default(),
+        packed_reader: Default::default(),
     };
     engine.start_put(
         now,
@@ -2992,6 +3000,8 @@ fn multi_process_packed_put_and_export_merge_rank_offers_and_scatter_shared_wind
             row: false,
             packed: None,
             source: PutSource::Host(Box::new(PinPutBytes(rowless_pin))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
     );
     assert!(engine.take_out().is_empty());
@@ -3083,6 +3093,7 @@ fn multi_process_packed_put_and_export_merge_rank_offers_and_scatter_shared_wind
         row_bytes: 4096,
         keys: vec![k_exp],
         releases: crate::pool::Releases::default(),
+        packed_reader: Default::default(),
     };
     engine.on_host_pinned(ExportId(77), Box::new(exp_pin));
     assert!(engine.take_out().is_empty());
@@ -3479,6 +3490,7 @@ fn cancel_during_gathering_packed_completes_cleanly_for_put_and_export() {
         row_bytes: 4096,
         keys: vec![k],
         releases: crate::pool::Releases::default(),
+        packed_reader: Default::default(),
     };
 
     // 1. Cancel Put while waiting for rank 1's PackedReply.
@@ -3500,6 +3512,8 @@ fn cancel_during_gathering_packed_completes_cleanly_for_put_and_export() {
             row: true,
             packed: None,
             source: PutSource::Host(Box::new(PinPutBytes(make_pin(), 0))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
     );
     assert!(matches!(wait_msg(&mut link1), Msg::PackedQuery { .. }));
@@ -3587,6 +3601,8 @@ fn cancel_during_gathering_packed_completes_cleanly_for_put_and_export() {
             row: false,
             packed: None,
             source: PutSource::Host(Box::new(PinPutBytes(make_pin(), 0))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
     );
     let Msg::PackedQuery {
@@ -3667,6 +3683,7 @@ fn cancel_during_gathering_packed_completes_cleanly_for_put_and_export() {
         row_bytes: 4096,
         keys: vec![k_raw],
         releases: crate::pool::Releases::default(),
+        packed_reader: Default::default(),
     };
     let _ = engine.handle(
         now,
@@ -3786,6 +3803,7 @@ fn cancel_during_gathering_packed_completes_cleanly_for_put_and_export() {
         row_bytes: 4096,
         keys: vec![k_child],
         releases: crate::pool::Releases::default(),
+        packed_reader: Default::default(),
     };
     let put_suffix = 406;
     engine.start_put(
@@ -3805,6 +3823,8 @@ fn cancel_during_gathering_packed_completes_cleanly_for_put_and_export() {
             row: false,
             packed: None,
             source: PutSource::Host(Box::new(PinPutBytes(child_pin, 2))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
     );
     let Msg::PackedQuery {
@@ -4189,6 +4209,7 @@ fn concurrent_puts_preserve_put_begin_order_across_async_packed_gather() {
             row_bytes: 4096,
             keys: vec![k],
             releases: crate::pool::Releases::default(),
+            packed_reader: Default::default(),
         };
         PutRequest {
             key: k,
@@ -4204,6 +4225,8 @@ fn concurrent_puts_preserve_put_begin_order_across_async_packed_gather() {
             row: true,
             packed: None,
             source: PutSource::Host(Box::new(TestPinPutBytes(pin, 0))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         }
     };
 
@@ -4388,6 +4411,7 @@ fn rank0_mixed_raw_local_packed_peer_uses_meta_worker_and_discards_cancelled_rep
         row_bytes: 4096,
         keys: vec![k],
         releases: releases.clone(),
+        packed_reader: Default::default(),
     };
     engine.start_put(
         now,
@@ -4406,6 +4430,8 @@ fn rank0_mixed_raw_local_packed_peer_uses_meta_worker_and_discards_cancelled_rep
             row: true,
             packed: None,
             source: PutSource::Host(Box::new(TestPinPutBytes(pin, 0))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
     );
 
@@ -4629,6 +4655,7 @@ fn multi_record_packed_put_falls_back_to_longest_fitting_child_suffix_on_limit()
         row_bytes: 4096,
         keys: vec![kp, kc],
         releases: crate::pool::Releases::default(),
+        packed_reader: Default::default(),
     };
     engine.start_put(
         now,
@@ -4647,6 +4674,8 @@ fn multi_record_packed_put_falls_back_to_longest_fitting_child_suffix_on_limit()
             row: true,
             packed: None,
             source: PutSource::Host(Box::new(TestPinPutBytes(pin, 0))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
     );
 
@@ -4763,6 +4792,8 @@ fn direct_gpu_put_copies_only_unheld_tail_pages_with_exact_checksums() {
                 pages: vec![PageId(0), PageId(1), PageId(2), PageId(3)],
                 slot: StateSlotId(7),
             },
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
     );
     // PutBegin goes out with ancestor_keys BEFORE any GPU D2H job is submitted.

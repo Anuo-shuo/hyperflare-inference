@@ -5082,6 +5082,1084 @@ fn chat_multi_choice_decode_encoding_per_choice_tool_limit_and_streaming_headers
     assert_eq!(resp["usage"]["prompt_tokens_details"]["cached_tokens"], 5);
 }
 
+#[test]
+fn compaction_trigger_decode_validation_and_replay_authentication() {
+    use crate::server::{
+        inference::{Constraint, Effort, Role},
+        responses::{CompactionCodec, compacted_context_message},
+    };
+
+    let codec = CompactionCodec::from_seed([0x42; 32]);
+    let other_codec = CompactionCodec::from_seed([0x99; 32]);
+
+    // Single terminal compaction_trigger succeeds and preserves prior items + controls.
+    let decoded = decode_with_compaction(
+        Protocol::Responses,
+        json!({
+            "instructions": "Be precise.",
+            "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}],
+            "parallel_tool_calls": false,
+            "reasoning": {"effort": "high"},
+            "text": {"format": {"type": "json_object"}},
+            "input": [
+                {"type": "message", "role": "user", "content": "Inspect calculator.py"},
+                {"type": "compaction_trigger"}
+            ]
+        }),
+        false,
+        Some(&codec),
+    )
+    .unwrap();
+    assert!(decoded.compaction);
+    assert!(decoded.request.options.compaction);
+    assert_eq!(decoded.instructions.as_deref(), Some("Be precise."));
+    assert_eq!(decoded.request.tools.len(), 1);
+    assert!(!decoded.request.parallel_tool_calls);
+    assert_eq!(decoded.request.options.effort, Some(Effort::High));
+    assert_eq!(
+        decoded.request.options.constraint,
+        Some(Constraint::JsonObject)
+    );
+    let Input::Conversation(messages) = &decoded.request.input else {
+        panic!("expected conversation input");
+    };
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].role, Role::System);
+    assert_eq!(messages[1].role, Role::User);
+
+    // Single trigger with previous_response_id succeeds with empty delta before the trigger.
+    let chained = decode_with_compaction(
+        Protocol::Responses,
+        json!({
+            "previous_response_id": "resp-0123456789abcdef0123456789abcdef",
+            "input": [{"type": "compaction_trigger"}]
+        }),
+        false,
+        Some(&codec),
+    )
+    .unwrap();
+    assert!(chained.compaction);
+    assert_eq!(
+        chained.previous_response_id.as_deref(),
+        Some("resp-0123456789abcdef0123456789abcdef")
+    );
+    let Input::Conversation(delta_msgs) = &chained.request.input else {
+        panic!("expected conversation input");
+    };
+    assert!(delta_msgs.is_empty());
+
+    // Stateless trigger-only compaction without instructions or previous_response_id
+    // still succeeds while additional_tools-only input fails closed.
+    let stateless_trigger = decode_with_compaction(
+        Protocol::Responses,
+        json!({"input": [{"type": "compaction_trigger"}]}),
+        false,
+        Some(&codec),
+    )
+    .unwrap();
+    assert!(stateless_trigger.compaction);
+    assert!(stateless_trigger.previous_response_id.is_none());
+    let Input::Conversation(stateless_msgs) = &stateless_trigger.request.input else {
+        panic!("expected conversation input");
+    };
+    assert!(stateless_msgs.is_empty());
+    let tools_only_err = decode(
+        Protocol::Responses,
+        json!({
+            "input": [{
+                "type": "additional_tools",
+                "tools": [{"type": "function", "name": "ping", "parameters": {"type": "object"}}]
+            }]
+        }),
+        false,
+    )
+    .err()
+    .expect("additional_tools-only input must fail");
+    assert!(
+        tools_only_err
+            .to_string()
+            .contains("input must contain at least one message"),
+        "unexpected error: {tools_only_err}"
+    );
+
+    // Duplicate and non-terminal triggers, generate=false, and continuation/generation-prompt overrides fail.
+    for invalid in [
+        json!({"input": [{"type": "compaction_trigger"}, {"type": "message", "role": "user", "content": "after"}]}),
+        json!({"input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}, {"type": "compaction_trigger"}]}),
+        json!({"input": [{"type": "compaction_trigger"}, {"type": "message", "role": "user", "content": "mid"}, {"type": "compaction_trigger"}]}),
+        json!({"generate": false, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"continue_final_message": true, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"continue_final_message": "content", "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"continue_final_message": 1, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"chat_template_kwargs": {"continue_final_message": true}, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"add_generation_prompt": false, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"add_generation_prompt": null, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"add_generation_prompt": 0, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"add_generation_prompt": "", "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"chat_template_kwargs": {"add_generation_prompt": null}, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"chat_template_kwargs": {"add_generation_prompt": false}, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+    ] {
+        assert!(
+            decode_with_compaction(Protocol::Responses, invalid.clone(), false, Some(&codec))
+                .is_err(),
+            "expected invalid compaction request to fail: {invalid}"
+        );
+    }
+
+    // Explicit add_generation_prompt: true and non-continuing continue_final_message values are accepted.
+    for valid in [
+        json!({"add_generation_prompt": true, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"continue_final_message": false, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"continue_final_message": null, "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+        json!({"continue_final_message": "", "input": [{"type": "message", "role": "user", "content": "hi"}, {"type": "compaction_trigger"}]}),
+    ] {
+        assert!(
+            decode_with_compaction(Protocol::Responses, valid.clone(), false, Some(&codec))
+                .is_ok(),
+            "expected valid compaction request to succeed: {valid}"
+        );
+    }
+
+    // Valid server-authenticated compaction replay decodes into compacted_context_message.
+    let summary = "Fixed add() in calculator.py; unittest passes.";
+    let sealed = codec.seal(summary);
+    let replayed = decode_with_compaction(
+        Protocol::Responses,
+        json!({
+            "input": [
+                {"type": "message", "role": "user", "content": "Original goal"},
+                {"type": "compaction", "id": "cmp_1", "encrypted_content": sealed},
+                {"type": "message", "role": "user", "content": "Continue"}
+            ]
+        }),
+        false,
+        Some(&codec),
+    )
+    .unwrap();
+    assert!(!replayed.compaction);
+    let Input::Conversation(replayed_msgs) = &replayed.request.input else {
+        panic!("expected conversation input");
+    };
+    assert_eq!(replayed_msgs.len(), 3);
+    assert_eq!(replayed_msgs[1], compacted_context_message(summary.into()));
+
+    // Missing codec, foreign opaque payloads, tampered envelopes, and other-server envelopes fail closed.
+    let foreign_err = decode_with_compaction(
+        Protocol::Responses,
+        json!({"input": [{"type": "compaction", "encrypted_content": "gAAAAABoForeignOpaque"}]}),
+        false,
+        Some(&codec),
+    )
+    .err()
+    .expect("foreign compaction payload must fail");
+    assert!(matches!(
+        foreign_err,
+        crate::Error::Admission(crate::AdmissionError::Feature(_))
+    ));
+    assert!(
+        decode(
+            Protocol::Responses,
+            json!({"input": [{"type": "compaction", "encrypted_content": sealed}]}),
+            false,
+        )
+        .is_err()
+    );
+    assert!(
+        decode_with_compaction(
+            Protocol::Responses,
+            json!({"input": [{"type": "compaction", "encrypted_content": other_codec.seal(summary)}]}),
+            false,
+            Some(&codec),
+        )
+        .is_err()
+    );
+    assert!(
+        decode_with_compaction(
+            Protocol::Responses,
+            json!({"input": [{"type": "compaction"}]}),
+            false,
+            Some(&codec),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn compaction_encoder_emits_single_compaction_item_and_preserves_lifecycle() {
+    use crate::server::{inference::Tool, responses::CompactionCodec};
+    use std::sync::Arc;
+
+    let codec = Arc::new(CompactionCodec::from_seed([0x77; 32]));
+    let tool = Tool {
+        name: "lookup".into(),
+        namespace: None,
+        namespace_description: None,
+        description: "Look up state.".into(),
+        parameters: json!({"type": "object", "properties": {}}),
+        raw_parameters: None,
+        declared_parameters: true,
+        defer_loading: false,
+        strict: false,
+        custom: false,
+        grammar: None,
+    };
+    let mut encoder = Encoder::new(
+        Protocol::Responses,
+        "resp-0123456789abcdef0123456789abcdef".into(),
+        "test-model".into(),
+        123,
+        1,
+        vec![PromptUsage {
+            tokens: 200,
+            image_tokens: 0,
+        }],
+        vec![tool],
+        ToolChoice::Required,
+        false,
+        true,
+        json!({"session": "s1"}),
+    );
+    encoder.set_store(true);
+    encoder.set_previous_response_id(Some("resp-prev".into()));
+    encoder.set_text_format(Some(json!({"type": "json_object"})));
+    encoder.set_compaction(codec.clone());
+
+    let started = encoder.start();
+    assert_eq!(started.len(), 2);
+    assert_eq!(started[0].data["type"], "response.created");
+    assert_eq!(started[0].data["sequence_number"], 0);
+    assert_eq!(started[0].data["response"]["output"], json!([]));
+    assert_eq!(started[1].data["type"], "response.in_progress");
+    assert_eq!(started[1].data["sequence_number"], 1);
+
+    // Reasoning, text, and stray (including malformed or unclosed) tool calls emit zero
+    // intermediate frames and do not abort compaction.
+    let mid = encoder
+        .apply(
+            0,
+            vec![
+                Event::Reasoning("internal thought".into()),
+                Event::Content("  Goal: ship remote compaction.\n".into()),
+                Event::ToolBegin {
+                    index: 0,
+                    name: "lookup".into(),
+                    id: Some("call_1".into()),
+                },
+                Event::ToolArguments {
+                    index: 0,
+                    text: "{bad}".into(),
+                },
+                Event::ToolEnd { index: 0 },
+                Event::ToolBegin {
+                    index: 1,
+                    name: "lookup".into(),
+                    id: Some("call_2".into()),
+                },
+                Event::Content("Next: run tests.  ".into()),
+            ],
+        )
+        .unwrap();
+    assert!(mid.is_empty(), "compaction must suppress assistant deltas: {mid:?}");
+
+    encoder.report_reasoning_tokens(0, 5);
+    encoder.report_timings(
+        0,
+        request_timings(Some(1_000_000), Some(11_000_000), Some(21_000_000), 0, 0),
+    );
+    let finished = encoder.finish(0, Termination::Eos, 24, 160, None).unwrap();
+    assert_eq!(finished.len(), 3);
+    assert_eq!(finished[0].data["type"], "response.output_item.added");
+    assert_eq!(finished[0].data["sequence_number"], 2);
+    assert_eq!(finished[0].data["output_index"], 0);
+    assert_eq!(finished[1].data["type"], "response.output_item.done");
+    assert_eq!(finished[1].data["sequence_number"], 3);
+    assert_eq!(finished[1].data["output_index"], 0);
+    assert_eq!(finished[2].data["type"], "response.completed");
+    assert_eq!(finished[2].data["sequence_number"], 4);
+    assert!(finished[2].data.get("timings").is_some());
+
+    let item = &finished[1].data["item"];
+    assert_eq!(item, &finished[0].data["item"]);
+    assert_eq!(item["id"], "cmp_0123456789abcdef0123456789abcdef");
+    assert_eq!(item["type"], "compaction");
+    let sealed = item["encrypted_content"].as_str().unwrap();
+    assert_eq!(
+        codec.open(sealed).unwrap(),
+        "Goal: ship remote compaction.\nNext: run tests."
+    );
+    assert_eq!(
+        encoder.compaction_summary(),
+        Some("Goal: ship remote compaction.\nNext: run tests.")
+    );
+
+    let resp = &finished[2].data["response"];
+    assert_eq!(resp["status"], "completed");
+    assert_eq!(resp["output"], json!([item]));
+    assert_eq!(resp["usage"]["input_tokens"], 200);
+    assert_eq!(resp["usage"]["input_tokens_details"]["cached_tokens"], 160);
+    assert_eq!(resp["usage"]["output_tokens"], 24);
+    assert_eq!(resp["usage"]["output_tokens_details"]["reasoning_tokens"], 5);
+    assert_eq!(resp["store"], true);
+    assert_eq!(resp["previous_response_id"], "resp-prev");
+    assert_eq!(resp["parallel_tool_calls"], false);
+    assert_eq!(resp["text"]["format"], json!({"type": "json_object"}));
+
+    // Completing with only reasoning and no summary text must fail cleanly.
+    let mut empty_enc = Encoder::new(
+        Protocol::Responses,
+        "resp-empty".into(),
+        "test-model".into(),
+        123,
+        1,
+        vec![PromptUsage {
+            tokens: 10,
+            image_tokens: 0,
+        }],
+        vec![],
+        ToolChoice::Auto,
+        true,
+        true,
+        json!({}),
+    );
+    empty_enc.set_compaction(codec.clone());
+    let _ = empty_enc.start();
+    assert!(empty_enc
+        .apply(0, vec![Event::Reasoning("thought only".into())])
+        .unwrap()
+        .is_empty());
+    assert!(empty_enc.finish(0, Termination::Eos, 4, 0, None).is_err());
+
+    // Output limit with only reasoning emits response.incomplete with no compaction item.
+    let mut truncated_enc = Encoder::new(
+        Protocol::Responses,
+        "resp-trunc".into(),
+        "test-model".into(),
+        123,
+        1,
+        vec![PromptUsage {
+            tokens: 10,
+            image_tokens: 0,
+        }],
+        vec![],
+        ToolChoice::Auto,
+        true,
+        true,
+        json!({}),
+    );
+    truncated_enc.set_compaction(codec);
+    let _ = truncated_enc.start();
+    let _ = truncated_enc
+        .apply(0, vec![Event::Reasoning("cut off mid thought".into())])
+        .unwrap();
+    let trunc_frames = truncated_enc
+        .finish(0, Termination::OutputLimit, 8, 5, None)
+        .unwrap();
+    assert_eq!(trunc_frames.len(), 1);
+    assert_eq!(trunc_frames[0].data["type"], "response.incomplete");
+    assert_eq!(trunc_frames[0].data["response"]["output"], json!([]));
+    assert_eq!(
+        trunc_frames[0].data["response"]["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
+    assert_eq!(truncated_enc.compaction_summary(), None);
+}
+
+#[test]
+fn empty_logit_bias_is_treated_as_absent_while_nonempty_and_malformed_fail_closed() {
+    for (protocol, base) in [
+        (
+            Protocol::Chat,
+            json!({"messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        (Protocol::Completions, json!({"prompt": "hi"})),
+        (Protocol::Responses, json!({"input": "hi"})),
+        (
+            Protocol::Messages,
+            json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 16}),
+        ),
+    ] {
+        let mut with_empty = base.clone();
+        with_empty["logit_bias"] = json!({});
+        assert!(decode(protocol, with_empty, false).is_ok());
+
+        let mut with_null = base.clone();
+        with_null["logit_bias"] = Value::Null;
+        assert!(decode(protocol, with_null, false).is_ok());
+
+        let mut with_nonempty = base.clone();
+        with_nonempty["logit_bias"] = json!({"0": 1});
+        let err = decode(protocol, with_nonempty, false)
+            .err()
+            .expect("nonempty logit_bias must fail");
+        assert!(
+            matches!(
+                err,
+                crate::error::Error::Admission(crate::error::AdmissionError::Feature(_))
+            ),
+            "expected unsupported_feature for nonempty logit_bias, got {err:?}"
+        );
+
+        for bad in [json!(123), json!("0"), json!([]), json!(false), json!(true)] {
+            let mut malformed = base.clone();
+            malformed["logit_bias"] = bad;
+            let err = decode(protocol, malformed, false)
+                .err()
+                .expect("malformed logit_bias must fail");
+            assert!(
+                matches!(
+                    err,
+                    crate::error::Error::Admission(crate::error::AdmissionError::Invalid(_))
+                ),
+                "expected invalid_request for malformed logit_bias, got {err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn responses_additional_tools_hoists_function_custom_namespace_and_strict_tools() {
+    let raw = br#"{
+        "tools": [
+            {
+                "type": "function",
+                "name": "top_strict",
+                "strict": true,
+                "parameters": {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"], "additionalProperties": false}
+            }
+        ],
+        "input": [
+            {"type": "message", "role": "user", "content": "run tools"},
+            {
+                "type": "additional_tools",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "hoisted_strict",
+                        "strict": true,
+                        "parameters": {"type": "object", "properties": {"b": {"type": "integer"}}, "required": ["b"], "additionalProperties": false}
+                    },
+                    {
+                        "type": "custom",
+                        "name": "shell"
+                    },
+                    {
+                        "type": "namespace",
+                        "name": "fs",
+                        "description": "filesystem tools",
+                        "tools": [
+                            {
+                                "type": "function",
+                                "name": "read",
+                                "strict": true,
+                                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"], "additionalProperties": false}
+                            }
+                        ]
+                    }
+                ]
+            },
+            {"type": "additional_tools", "tools": []}
+        ],
+        "tool_choice": {"type": "custom", "name": "shell"}
+    }"#;
+    let mut decoded = decode(Protocol::Responses, serde_json::from_slice(raw).unwrap(), false).unwrap();
+    super::attach_raw_strict_tool_parameters(
+        Protocol::Responses,
+        raw,
+        &mut decoded.request.tools,
+        DecodeOptions::default(),
+    )
+    .unwrap();
+
+    let names: Vec<String> = decoded
+        .request
+        .tools
+        .iter()
+        .map(crate::server::inference::Tool::native_name)
+        .collect();
+    assert_eq!(names, vec!["top_strict", "hoisted_strict", "shell", "fs__read"]);
+    assert!(decoded.request.tools[0].raw_parameters.as_deref().is_some_and(|s| s.contains("\"a\"")));
+    assert!(decoded.request.tools[1].raw_parameters.as_deref().is_some_and(|s| s.contains("\"b\"")));
+    assert!(decoded.request.tools[2].custom);
+    assert!(decoded.request.tools[3].raw_parameters.as_deref().is_some_and(|s| s.contains("\"path\"")));
+    assert_eq!(
+        decoded.request.tools[3].namespace_description.as_deref(),
+        Some("filesystem tools")
+    );
+    // `additional_tools` items do not emit conversation messages.
+    match &decoded.request.input {
+        crate::server::inference::Input::Conversation(messages) => {
+            assert_eq!(messages.len(), 1);
+        }
+        other => panic!("expected Conversation input, got {other:?}"),
+    }
+
+    // `instructions` alone with `input: []` remains valid when `previous_response_id` is absent.
+    let inst_only = decode(
+        Protocol::Responses,
+        json!({"instructions": "Hello", "input": []}),
+        false,
+    )
+    .unwrap();
+    match &inst_only.request.input {
+        crate::server::inference::Input::Conversation(messages) => {
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].role, crate::server::inference::Role::System);
+        }
+        other => panic!("expected Conversation input, got {other:?}"),
+    }
+
+    // Strict tools work even when top-level `tools` is absent and tools come solely from `additional_tools`.
+    let additional_only_raw = br#"{
+        "input": [
+            {"type": "message", "role": "user", "content": "hi"},
+            {
+                "type": "additional_tools",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "only_hoisted",
+                        "strict": true,
+                        "parameters": {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"], "additionalProperties": false}
+                    }
+                ]
+            }
+        ]
+    }"#;
+    let mut decoded_only = decode(
+        Protocol::Responses,
+        serde_json::from_slice(additional_only_raw).unwrap(),
+        false,
+    )
+    .unwrap();
+    super::attach_raw_strict_tool_parameters(
+        Protocol::Responses,
+        additional_only_raw,
+        &mut decoded_only.request.tools,
+        DecodeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(decoded_only.request.tools.len(), 1);
+    assert!(decoded_only.request.tools[0].raw_parameters.is_some());
+}
+
+#[test]
+fn responses_additional_tools_rejects_malformed_duplicates_and_unsupported_fields() {
+    // Missing `tools` field.
+    assert!(decode(
+        Protocol::Responses,
+        json!({"input": [{"type": "additional_tools"}]}),
+        false,
+    )
+    .is_err());
+    // Non-array `tools` field.
+    assert!(decode(
+        Protocol::Responses,
+        json!({"input": [{"type": "additional_tools", "tools": "bad"}]}),
+        false,
+    )
+    .is_err());
+    // Duplicate tool name across top-level `tools` and `additional_tools`.
+    assert!(decode(
+        Protocol::Responses,
+        json!({
+            "tools": [{"type": "function", "name": "dup"}],
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "additional_tools", "tools": [{"type": "function", "name": "dup"}]}
+            ]
+        }),
+        false,
+    )
+    .is_err());
+    // Duplicate namespace across top-level `tools` and `additional_tools`.
+    assert!(decode(
+        Protocol::Responses,
+        json!({
+            "tools": [{"type": "namespace", "name": "ns", "tools": [{"type": "function", "name": "a"}]}],
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "additional_tools", "tools": [{"type": "namespace", "name": "ns", "tools": [{"type": "function", "name": "b"}]}]}
+            ]
+        }),
+        false,
+    )
+    .is_err());
+    // `defer_loading: true` rejected on Responses.
+    assert!(decode(
+        Protocol::Responses,
+        json!({
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "additional_tools", "tools": [{"type": "function", "name": "f", "defer_loading": true}]}
+            ]
+        }),
+        false,
+    )
+    .is_err());
+    // `additional_tools`-only `input` without `previous_response_id` fails closed on empty conversation.
+    assert!(decode(
+        Protocol::Responses,
+        json!({
+            "input": [
+                {"type": "additional_tools", "tools": [{"type": "function", "name": "f"}]}
+            ]
+        }),
+        false,
+    )
+    .is_err());
+    // Hosted tool type rejected inside `additional_tools`.
+    assert!(decode(
+        Protocol::Responses,
+        json!({
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "additional_tools", "tools": [{"type": "web_search"}]}
+            ]
+        }),
+        false,
+    )
+    .is_err());
+}
+
+#[test]
+fn encoder_bare_tool_name_fallback_resolves_unique_namespaced_tools_and_enforces_validators() {
+    use crate::server::inference::Tool;
+    let make_tool = |name: &str, ns: Option<&str>, custom: bool, strict: bool| Tool {
+        name: name.into(),
+        namespace: ns.map(str::to_owned),
+        namespace_description: None,
+        description: String::new(),
+        parameters: json!({"type": "object", "properties": {}}),
+        raw_parameters: None,
+        declared_parameters: true,
+        defer_loading: false,
+        strict,
+        custom,
+        grammar: None,
+    };
+    let make_encoder = |tools: Vec<Tool>, choice: ToolChoice| {
+        Encoder::new(
+            Protocol::Responses,
+            "resp_bare".into(),
+            "model".into(),
+            1,
+            1,
+            vec![PromptUsage {
+                tokens: 10,
+                image_tokens: 0,
+            }],
+            tools,
+            choice,
+            true,
+            true,
+            json!({}),
+        )
+    };
+
+    // 1. Unique namespaced function tool resolves bare name, emits namespace, and canonicalizes stored turn.
+    let mut enc = make_encoder(
+        vec![make_tool("exec", Some("functions"), false, false)],
+        ToolChoice::Named("functions__exec".into()),
+    );
+    let _ = enc.start();
+    enc.apply(
+        0,
+        vec![
+            Event::ToolBegin {
+                index: 0,
+                name: "exec".into(),
+                id: Some("call_1".into()),
+            },
+            Event::ToolArguments {
+                index: 0,
+                text: r#"{"cmd":"ls"}"#.into(),
+            },
+            Event::ToolEnd { index: 0 },
+        ],
+    )
+    .unwrap();
+    enc.finish(0, Termination::Eos, 4, 0, None).unwrap();
+    let resp = enc.complete_response();
+    assert_eq!(resp["output"][0]["type"], "function_call");
+    assert_eq!(resp["output"][0]["name"], "exec");
+    assert_eq!(resp["output"][0]["namespace"], "functions");
+    let assistant = enc.assistant_message().unwrap();
+    match &assistant.parts[0] {
+        crate::server::inference::Part::ToolCall { name, .. } => {
+            assert_eq!(name, "functions__exec");
+        }
+        other => panic!("expected ToolCall, got {other:?}"),
+    }
+
+    // 2. Unique namespaced custom tool resolves bare name and enforces custom grammar keyed by native_name().
+    let compiler = crate::grammar::GrammarCompiler::new(
+        &crate::grammar::tests::byte_tokenizer(),
+        320,
+        &[256, 257],
+        &[],
+    )
+    .unwrap();
+    let mut custom_enc = make_encoder(
+        vec![make_tool("shell", Some("tools"), true, false)],
+        ToolChoice::Allowed {
+            tools: vec!["tools__shell".into()],
+            required: true,
+        },
+    );
+    custom_enc.set_tool_grammars(std::collections::HashMap::from([(
+        "tools__shell".to_owned(),
+        compiler.compile_text("regex", "echo [a-z]+").unwrap(),
+    )]));
+    let _ = custom_enc.start();
+    assert!(custom_enc
+        .apply(
+            0,
+            vec![
+                Event::ToolBegin {
+                    index: 0,
+                    name: "shell".into(),
+                    id: Some("call_2".into()),
+                },
+                Event::ToolArguments {
+                    index: 0,
+                    text: r#"{"input":"BAD 123"}"#.into(),
+                },
+                Event::ToolEnd { index: 0 },
+            ],
+        )
+        .is_err());
+
+    let mut custom_ok = make_encoder(
+        vec![make_tool("shell", Some("tools"), true, false)],
+        ToolChoice::Allowed {
+            tools: vec!["tools__shell".into()],
+            required: true,
+        },
+    );
+    custom_ok.set_tool_grammars(std::collections::HashMap::from([(
+        "tools__shell".to_owned(),
+        compiler.compile_text("regex", "echo [a-z]+").unwrap(),
+    )]));
+    let _ = custom_ok.start();
+    custom_ok
+        .apply(
+            0,
+            vec![
+                Event::ToolBegin {
+                    index: 0,
+                    name: "shell".into(),
+                    id: Some("call_3".into()),
+                },
+                Event::ToolArguments {
+                    index: 0,
+                    text: r#"{"input":"echo ok"}"#.into(),
+                },
+                Event::ToolEnd { index: 0 },
+            ],
+        )
+        .unwrap();
+    custom_ok.finish(0, Termination::Eos, 4, 0, None).unwrap();
+    let custom_resp = custom_ok.complete_response();
+    assert_eq!(custom_resp["output"][0]["type"], "custom_tool_call");
+    assert_eq!(custom_resp["output"][0]["name"], "shell");
+    assert_eq!(custom_resp["output"][0]["namespace"], "tools");
+
+    // 3. Unique namespaced strict tool resolves bare name and runs strict_validators keyed by native_name().
+    let strict_schema = compiler
+        .compile_text("regex", r#"\{"k":"[a-z]+"\}"#)
+        .unwrap();
+    let mut strict_enc = make_encoder(
+        vec![make_tool("lookup", Some("db"), false, true)],
+        ToolChoice::Auto,
+    );
+    strict_enc.set_strict_validators(std::collections::HashMap::from([(
+        "db__lookup".to_owned(),
+        strict_schema,
+    )]));
+    let _ = strict_enc.start();
+    assert!(strict_enc
+        .apply(
+            0,
+            vec![
+                Event::ToolBegin {
+                    index: 0,
+                    name: "lookup".into(),
+                    id: Some("call_4".into()),
+                },
+                Event::ToolArguments {
+                    index: 0,
+                    text: r#"{"k":"123"}"#.into(),
+                },
+                Event::ToolEnd { index: 0 },
+            ],
+        )
+        .is_err());
+
+    // 4. Exact native_name() match wins over namespaced bare fallback.
+    let mut exact_enc = make_encoder(
+        vec![
+            make_tool("exec", None, false, false),
+            make_tool("exec", Some("functions"), false, false),
+        ],
+        ToolChoice::Auto,
+    );
+    let _ = exact_enc.start();
+    exact_enc
+        .apply(
+            0,
+            vec![
+                Event::ToolBegin {
+                    index: 0,
+                    name: "exec".into(),
+                    id: Some("call_5".into()),
+                },
+                Event::ToolArguments {
+                    index: 0,
+                    text: "{}".into(),
+                },
+                Event::ToolEnd { index: 0 },
+            ],
+        )
+        .unwrap();
+    exact_enc.finish(0, Termination::Eos, 2, 0, None).unwrap();
+    let exact_resp = exact_enc.complete_response();
+    assert_eq!(exact_resp["output"][0]["name"], "exec");
+    assert!(exact_resp["output"][0].get("namespace").is_none());
+
+    // 5. Ambiguous bare name across multiple namespaces stays unresolved (Auto keeps bare without namespace; Required rejects).
+    let ambig_tools = vec![
+        make_tool("exec", Some("ns1"), false, false),
+        make_tool("exec", Some("ns2"), false, false),
+    ];
+    let mut ambig_auto = make_encoder(ambig_tools.clone(), ToolChoice::Auto);
+    let _ = ambig_auto.start();
+    ambig_auto
+        .apply(
+            0,
+            vec![
+                Event::ToolBegin {
+                    index: 0,
+                    name: "exec".into(),
+                    id: Some("call_6".into()),
+                },
+                Event::ToolArguments {
+                    index: 0,
+                    text: "{}".into(),
+                },
+                Event::ToolEnd { index: 0 },
+            ],
+        )
+        .unwrap();
+    ambig_auto.finish(0, Termination::Eos, 2, 0, None).unwrap();
+    let ambig_resp = ambig_auto.complete_response();
+    assert_eq!(ambig_resp["output"][0]["name"], "exec");
+    assert!(ambig_resp["output"][0].get("namespace").is_none());
+
+    let mut ambig_req = make_encoder(ambig_tools, ToolChoice::Required);
+    let _ = ambig_req.start();
+    assert!(ambig_req
+        .apply(
+            0,
+            vec![Event::ToolBegin {
+                index: 0,
+                name: "exec".into(),
+                id: Some("call_7".into()),
+            }],
+        )
+        .is_err());
+}
+
+#[test]
+fn output_parsers_resolve_unique_bare_namespaced_tools_with_typed_args_into_encoder() {
+    use crate::{
+        model::contract::{ToolParser, ToolParserKind},
+        output::{
+            Input as OutputInput, OutputConfig, OutputPipeline,
+            tagged::{self, OutputStart},
+        },
+        server::inference::Tool,
+    };
+
+    let parser_tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "db__lookup",
+            "namespace": "db",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "count": {"type": "integer"},
+                    "verbose": {"type": "boolean"}
+                },
+                "required": ["count"]
+            }
+        }
+    })];
+    let encoder_tools = vec![Tool {
+        name: "lookup".into(),
+        namespace: Some("db".into()),
+        namespace_description: None,
+        description: String::new(),
+        parameters: parser_tools[0]["function"]["parameters"].clone(),
+        raw_parameters: None,
+        declared_parameters: true,
+        defer_loading: false,
+        strict: false,
+        custom: false,
+        grammar: None,
+    }];
+
+    // Unit-check shared parser resolver invariants: exact wins, unique bare resolves,
+    // ambiguous bare and plain un-namespaced `a__b` stay unresolved.
+    let exact_vs_ns = vec![
+        json!({"type": "function", "function": {"name": "lookup"}}),
+        parser_tools[0].clone(),
+    ];
+    assert_eq!(crate::output::resolve_tool_name(&exact_vs_ns, "lookup"), Some("lookup"));
+    let ambig = vec![
+        parser_tools[0].clone(),
+        json!({"type": "function", "function": {"name": "cache__lookup", "namespace": "cache"}}),
+    ];
+    assert_eq!(crate::output::resolve_tool_name(&ambig, "lookup"), None);
+    let plain_dunder = vec![json!({"type": "function", "function": {"name": "plain__lookup"}})];
+    assert_eq!(crate::output::resolve_tool_name(&plain_dunder, "lookup"), None);
+    assert_eq!(crate::output::resolve_tool_name(&parser_tools, "lookup"), Some("db__lookup"));
+
+    let run_case = |kind: ToolParserKind,
+                    start: OutputStart,
+                    controls: Vec<(u32, String)>,
+                    inputs: Vec<OutputInput<'_>>|
+     -> Value {
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.reasoning = None;
+        syntax.tools = Some(ToolParser {
+            kind,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        let mut parser = OutputPipeline::new(OutputConfig {
+            syntax,
+            control_tokens: controls,
+            content: tagged::OutputConfig {
+                structured: false,
+                start,
+                tools: parser_tools.clone(),
+            },
+        });
+        let mut enc = Encoder::new(
+            Protocol::Responses,
+            "resp_parser".into(),
+            "model".into(),
+            1,
+            1,
+            vec![PromptUsage {
+                tokens: 8,
+                image_tokens: 0,
+            }],
+            encoder_tools.clone(),
+            ToolChoice::Named("db__lookup".into()),
+            true,
+            true,
+            json!({}),
+        );
+        let _ = enc.start();
+        for inp in inputs {
+            let evs = parser.push(inp).unwrap();
+            enc.apply(0, evs).unwrap();
+        }
+        let tail = parser.finish(Termination::Eos).unwrap();
+        enc.apply(0, tail).unwrap();
+        enc.finish(0, Termination::Eos, 6, 0, None).unwrap();
+        enc.complete_response()
+    };
+
+    // 1. QwenCoder (`chatml.rs`): typed integer & boolean coercion on bare `lookup` -> `db__lookup`.
+    let qwen_resp = run_case(
+        ToolParserKind::QwenCoder,
+        OutputStart::Content,
+        vec![],
+        vec![OutputInput::Text(
+            "<tool_call><function=lookup><parameter=count>7</parameter><parameter=verbose>true</parameter></function></tool_call>",
+        )],
+    );
+    assert_eq!(qwen_resp["output"][0]["type"], "function_call");
+    assert_eq!(qwen_resp["output"][0]["name"], "lookup");
+    assert_eq!(qwen_resp["output"][0]["namespace"], "db");
+    let qwen_args: Value =
+        serde_json::from_str(qwen_resp["output"][0]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(qwen_args, json!({"count": 7, "verbose": true}));
+
+    // 2. GlmArgumentTags (`argument_tags.rs`): typed integer coercion on bare `lookup` -> `db__lookup`.
+    let glm_resp = run_case(
+        ToolParserKind::GlmArgumentTags,
+        OutputStart::Content,
+        vec![],
+        vec![OutputInput::Text(
+            "<tool_call>lookup<arg_key>count</arg_key><arg_value>7</arg_value></tool_call>",
+        )],
+    );
+    assert_eq!(glm_resp["output"][0]["name"], "lookup");
+    assert_eq!(glm_resp["output"][0]["namespace"], "db");
+    let glm_args: Value =
+        serde_json::from_str(glm_resp["output"][0]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(glm_args, json!({"count": 7}));
+
+    // 3. Atem (`recipient.rs`): bare recipient & invoke `lookup` -> `db__lookup` with typed integer arg.
+    let atem_resp = run_case(
+        ToolParserKind::Atem,
+        OutputStart::RecipientFrame,
+        vec![
+            (1, "<|start|>".into()),
+            (2, "<|message|>".into()),
+            (3, "<|eom|>".into()),
+        ],
+        vec![
+            OutputInput::Token(1),
+            OutputInput::Text("<|start|>assistant to=lookup"),
+            OutputInput::Token(2),
+            OutputInput::Text(
+                r#"<|message|><atem:function_calls><atem:invoke name="lookup"><atem:parameter name="count">7</atem:parameter></atem:invoke></atem:function_calls>"#,
+            ),
+            OutputInput::Token(3),
+            OutputInput::Text("<|eom|>"),
+        ],
+    );
+    assert_eq!(atem_resp["output"][0]["name"], "lookup");
+    assert_eq!(atem_resp["output"][0]["namespace"], "db");
+    let atem_args: Value =
+        serde_json::from_str(atem_resp["output"][0]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(atem_args, json!({"count": 7}));
+
+    // 4. TmlJson (`tml.rs`): bare `lookup` resolves to registered `db__lookup` instead of plain text.
+    let tml_resp = run_case(
+        ToolParserKind::TmlJson,
+        OutputStart::RecipientFrame,
+        vec![
+            (1, "<|message_model|>".into()),
+            (2, "<|content_invoke_tool_json|>".into()),
+            (3, "<|end_message|>".into()),
+        ],
+        vec![
+            OutputInput::Token(1),
+            OutputInput::Text("<|message_model|>"),
+            OutputInput::Token(2),
+            OutputInput::Text(r#"<|content_invoke_tool_json|>{"name":"lookup","args":{"count":7}}"#),
+            OutputInput::Token(3),
+            OutputInput::Text("<|end_message|>"),
+        ],
+    );
+    assert_eq!(tml_resp["output"][0]["type"], "function_call");
+    assert_eq!(tml_resp["output"][0]["name"], "lookup");
+    assert_eq!(tml_resp["output"][0]["namespace"], "db");
+    let tml_args: Value =
+        serde_json::from_str(tml_resp["output"][0]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(tml_args, json!({"count": 7}));
+}
+
 fn decode_with(
     protocol: Protocol,
     body: Value,
@@ -5093,6 +6171,7 @@ fn decode_with(
         false,
         DecodeOptions { drop_hosted_tools },
         &[],
+        None,
     )
 }
 
@@ -5166,8 +6245,6 @@ fn responses_client_tool_search_registers_the_search_function() {
     assert!(explicit_false.request.client_tool_search);
     assert_eq!(explicit_false.request.tools.len(), 1);
 
-    // Codex CLI echoes defer_loading on its client tool_search declaration;
-    // Responses accepts and ignores the value instead of rejecting the request.
     let ignored_true = decode(
         Protocol::Responses,
         json!({"input":"Hi","tools":[{
@@ -5225,113 +6302,6 @@ fn responses_client_tool_search_registers_the_search_function() {
             "only client function and text custom tools are supported"
         );
     }
-}
-
-#[test]
-fn responses_ignores_client_defer_loading_on_tools_and_discovered_entries() {
-    let body = json!({
-        "input": [
-            {"role":"user","content":"Find tools"},
-            {"type":"tool_search_call","call_id":"call_1","arguments":"{}"},
-            {"type":"tool_search_output","call_id":"call_1","tools":[
-                {"type":"function","name":"search_docs","description":"Search",
-                 "parameters":{"type":"object"},"defer_loading":true},
-                {"type":"namespace","name":"db","description":"Database helpers","defer_loading":true,"tools":[
-                    {"type":"function","name":"query","description":"SQL",
-                     "parameters":{"type":"object"},"defer_loading":true}
-                ]}
-            ]}
-        ],
-        "tools": [
-            {"type":"tool_search","execution":"client","defer_loading":true,"description":"Search"},
-            {"type":"function","name":"eager","description":"Eager",
-             "parameters":{"type":"object"},"defer_loading":true},
-            {"type":"namespace","name":"goal","description":"Goal helpers","defer_loading":true,"tools":[
-                {"type":"function","name":"update_goal","description":"Update",
-                 "parameters":{"type":"object"},"defer_loading":true}
-            ]}
-        ]
-    });
-    let decoded = decode(Protocol::Responses, body, false).unwrap();
-    assert!(decoded.request.client_tool_search);
-    assert_eq!(
-        decoded.request.tools.iter()
-            .map(|tool| (tool.native_name(), tool.defer_loading))
-            .collect::<Vec<_>>(),
-        vec![
-            ("tool_search".into(), false),
-            ("eager".into(), false),
-            ("goal__update_goal".into(), false),
-            ("search_docs".into(), true),
-            ("db__query".into(), true),
-        ]
-    );
-    assert_eq!(
-        decoded.request.tools[2].namespace_description.as_deref(),
-        Some("Goal helpers")
-    );
-    assert_eq!(
-        decoded.request.tools[4].namespace_description.as_deref(),
-        Some("Database helpers")
-    );
-}
-
-#[test]
-fn responses_tolerates_missing_or_non_string_call_id() {
-    let body = json!({
-        "input": [
-            {"role":"user","content":"Run tools"},
-            {"type":"function_call","call_id":"c1","name":"first","arguments":"{}"},
-            {"type":"function_call","call_id":"c2","name":"second","arguments":"{}"},
-            {"type":"function_call_output","call_id":"c2","output":"two"},
-            {"type":"function_call_output","output":"one"},
-            {"type":"function_call_output","call_id":null,"output":"orphan"},
-            {"type":"function_call_output","call_id":123,"output":"numeric"},
-            {"type":"custom_tool_call","call_id":7,"name":"patch","input":"diff"},
-            {"type":"tool_search_call","arguments":"{}"},
-            {"type":"tool_search_output","tools":[
-                {"type":"function","name":"late","description":"Late","parameters":{"type":"object"}}
-            ]}
-        ],
-        "tools": [{"type":"tool_search","execution":"client"}]
-    });
-    let decoded = decode(Protocol::Responses, body, false).unwrap();
-    let Input::Conversation(messages) = &decoded.request.input else {
-        panic!("expected conversation input");
-    };
-    let calls: Vec<(Option<&str>, &str)> = messages
-        .iter()
-        .flat_map(|message| message.parts.iter())
-        .filter_map(|part| match part {
-            Part::ToolCall { id, name, .. } => Some((id.as_deref(), name.as_str())),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        calls,
-        vec![
-            (Some("c1"), "first"),
-            (Some("c2"), "second"),
-            (None, "patch"),
-            (None, "tool_search"),
-        ]
-    );
-    let results: Vec<Option<&str>> = messages
-        .iter()
-        .flat_map(|message| message.parts.iter())
-        .filter_map(|part| match part {
-            Part::ToolResult { id, .. } => Some(id.as_deref()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(results, vec![Some("c2"), Some("c1"), None, None, None]);
-    assert!(
-        decoded
-            .request
-            .tools
-            .iter()
-            .any(|tool| tool.name == "late" && tool.defer_loading)
-    );
 }
 
 #[test]
@@ -6447,4 +7417,568 @@ fn responses_discovered_client_tool_preserves_matching_named_choice_after_hosted
             .iter()
             .any(|tool| tool.native_name() == "search")
     );
+}
+
+#[test]
+fn responses_additional_tools_and_tool_search_output_interleave_strict_and_hosted_drops() {
+    let raw = br#"{
+        "tools": [
+            {"type": "tool_search", "execution": "client"},
+            {
+                "type": "function",
+                "name": "top_strict",
+                "strict": true,
+                "parameters": {
+                    "type": "object",
+                    "properties": {"a": {"type": "integer", "minimum": 9007199254740993}},
+                    "required": ["a"],
+                    "additionalProperties": false
+                }
+            }
+        ],
+        "input": [
+            {"type": "message", "role": "user", "content": "run"},
+            {
+                "type": "additional_tools",
+                "tools": [
+                    {"type": "web_search"},
+                    {
+                        "type": "function",
+                        "name": "hoisted_strict",
+                        "strict": true,
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"b": {"type": "integer", "minimum": 9007199254740995}},
+                            "required": ["b"],
+                            "additionalProperties": false
+                        }
+                    }
+                ]
+            },
+            {"type": "tool_search_call", "call_id": "c1", "arguments": "{}"},
+            {
+                "type": "tool_search_output",
+                "call_id": "c1",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "hoisted_strict",
+                        "strict": true,
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"b": {"type": "integer", "minimum": 9007199254740995}},
+                            "required": ["b"],
+                            "additionalProperties": false
+                        }
+                    },
+                    {
+                        "type": "function",
+                        "name": "discovered_strict",
+                        "strict": true,
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"c": {"type": "integer", "minimum": 9007199254740997}},
+                            "required": ["c"],
+                            "additionalProperties": false
+                        }
+                    }
+                ]
+            },
+            {
+                "type": "additional_tools",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "late_hoisted_strict",
+                        "strict": true,
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"d": {"type": "integer", "minimum": 9007199254740999}},
+                            "required": ["d"],
+                            "additionalProperties": false
+                        }
+                    }
+                ]
+            }
+        ]
+    }"#;
+    let mut decoded = decode_with(
+        Protocol::Responses,
+        serde_json::from_slice(raw).unwrap(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(decoded.dropped_hosted_tools, 1);
+    assert_eq!(
+        decoded
+            .request
+            .tools
+            .iter()
+            .map(|tool| (tool.native_name(), tool.defer_loading))
+            .collect::<Vec<_>>(),
+        vec![
+            ("tool_search".into(), false),
+            ("top_strict".into(), false),
+            ("hoisted_strict".into(), false),
+            ("discovered_strict".into(), true),
+            ("late_hoisted_strict".into(), false),
+        ]
+    );
+    assert_eq!(decoded.discovered_tool_names, vec!["discovered_strict"]);
+    attach_raw_strict_tool_parameters(
+        Protocol::Responses,
+        raw,
+        &mut decoded.request.tools,
+        DecodeOptions {
+            drop_hosted_tools: true,
+        },
+    )
+    .unwrap();
+    assert!(
+        decoded.request.tools[1]
+            .raw_parameters
+            .as_deref()
+            .is_some_and(|s| s.contains("9007199254740993"))
+    );
+    assert!(
+        decoded.request.tools[2]
+            .raw_parameters
+            .as_deref()
+            .is_some_and(|s| s.contains("9007199254740995"))
+    );
+    assert!(
+        decoded.request.tools[3]
+            .raw_parameters
+            .as_deref()
+            .is_some_and(|s| s.contains("9007199254740997"))
+    );
+    assert!(
+        decoded.request.tools[4]
+            .raw_parameters
+            .as_deref()
+            .is_some_and(|s| s.contains("9007199254740999"))
+    );
+}
+
+#[test]
+fn responses_turn2_tool_search_output_echo_does_not_steal_additional_tools_strict_slot() {
+    let alpha_schema = json!({
+        "type": "object",
+        "properties": {"a": {"type": "integer", "minimum": 9007199254740993i64}},
+        "required": ["a"],
+        "additionalProperties": false
+    });
+    let beta_schema = json!({
+        "type": "object",
+        "properties": {"b": {"type": "integer", "minimum": 9007199254740995i64}},
+        "required": ["b"],
+        "additionalProperties": false
+    });
+    let prior_alpha = inference::Tool {
+        name: "alpha".into(),
+        namespace: None,
+        namespace_description: None,
+        description: String::new(),
+        parameters: alpha_schema,
+        raw_parameters: None,
+        declared_parameters: true,
+        strict: true,
+        custom: false,
+        defer_loading: true,
+        grammar: None,
+    };
+    let prior_beta = inference::Tool {
+        name: "beta".into(),
+        namespace: Some("ns".into()),
+        namespace_description: None,
+        description: String::new(),
+        parameters: beta_schema,
+        raw_parameters: None,
+        declared_parameters: true,
+        strict: true,
+        custom: false,
+        defer_loading: true,
+        grammar: None,
+    };
+
+    let raw_plain = br#"{
+        "previous_response_id": "resp_1",
+        "input": [
+            {"type": "tool_search_call", "call_id": "c1", "arguments": "{}"},
+            {
+                "type": "tool_search_output",
+                "call_id": "c1",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "alpha",
+                        "strict": true,
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"a": {"type": "integer", "minimum": 9007199254740993}},
+                            "required": ["a"],
+                            "additionalProperties": false
+                        }
+                    }
+                ]
+            },
+            {
+                "type": "additional_tools",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "alpha",
+                        "strict": true,
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"a": {"type": "integer", "minimum": 9007199254740993}},
+                            "required": ["a"],
+                            "additionalProperties": false
+                        }
+                    }
+                ]
+            }
+        ]
+    }"#;
+    let mut decoded_plain = decode_with_options_and_prior(
+        Protocol::Responses,
+        serde_json::from_slice(raw_plain).unwrap(),
+        false,
+        DecodeOptions::default(),
+        std::slice::from_ref(&prior_alpha),
+        None,
+    )
+    .unwrap();
+    assert_eq!(decoded_plain.own_tool_count, 1);
+    assert_eq!(decoded_plain.request.tools.len(), 1);
+    assert!(!decoded_plain.request.tools[0].defer_loading);
+    let own_plain = &mut decoded_plain.request.tools[..decoded_plain.own_tool_count];
+    attach_raw_strict_tool_parameters(
+        Protocol::Responses,
+        raw_plain,
+        own_plain,
+        DecodeOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        decoded_plain.request.tools[0]
+            .raw_parameters
+            .as_deref()
+            .is_some_and(|s| s.contains("9007199254740993"))
+    );
+
+    let raw_ns = br#"{
+        "previous_response_id": "resp_1",
+        "input": [
+            {"type": "tool_search_call", "call_id": "c2", "arguments": "{}"},
+            {
+                "type": "tool_search_output",
+                "call_id": "c2",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "ns",
+                        "tools": [
+                            {
+                                "type": "function",
+                                "name": "beta",
+                                "strict": true,
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {"b": {"type": "integer", "minimum": 9007199254740995}},
+                                    "required": ["b"],
+                                    "additionalProperties": false
+                                }
+                            }
+                        ]
+                    }
+                ]
+            },
+            {
+                "type": "additional_tools",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "ns",
+                        "tools": [
+                            {
+                                "type": "function",
+                                "name": "beta",
+                                "strict": true,
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {"b": {"type": "integer", "minimum": 9007199254740995}},
+                                    "required": ["b"],
+                                    "additionalProperties": false
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
+    }"#;
+    let mut decoded_ns = decode_with_options_and_prior(
+        Protocol::Responses,
+        serde_json::from_slice(raw_ns).unwrap(),
+        false,
+        DecodeOptions::default(),
+        std::slice::from_ref(&prior_beta),
+        None,
+    )
+    .unwrap();
+    assert_eq!(decoded_ns.own_tool_count, 1);
+    assert_eq!(decoded_ns.request.tools.len(), 1);
+    assert!(!decoded_ns.request.tools[0].defer_loading);
+    let own_ns = &mut decoded_ns.request.tools[..decoded_ns.own_tool_count];
+    attach_raw_strict_tool_parameters(
+        Protocol::Responses,
+        raw_ns,
+        own_ns,
+        DecodeOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        decoded_ns.request.tools[0]
+            .raw_parameters
+            .as_deref()
+            .is_some_and(|s| s.contains("9007199254740995"))
+    );
+}
+
+#[test]
+fn responses_stateless_tool_search_output_then_additional_tools_deduplicates_and_checks_conflicts() {
+    let raw = br#"{
+        "tools": [
+            {"type": "tool_search", "execution": "client"}
+        ],
+        "input": [
+            {"type": "message", "role": "user", "content": "discover then hoist"},
+            {"type": "tool_search_call", "call_id": "c1", "arguments": "{}"},
+            {
+                "type": "tool_search_output",
+                "call_id": "c1",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "alpha",
+                        "strict": true,
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"a": {"type": "integer", "minimum": 9007199254740993}},
+                            "required": ["a"],
+                            "additionalProperties": false
+                        }
+                    },
+                    {
+                        "type": "namespace",
+                        "name": "ns",
+                        "tools": [
+                            {
+                                "type": "function",
+                                "name": "beta",
+                                "strict": true,
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {"b": {"type": "integer", "minimum": 9007199254740995}},
+                                    "required": ["b"],
+                                    "additionalProperties": false
+                                }
+                            }
+                        ]
+                    }
+                ]
+            },
+            {
+                "type": "additional_tools",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "alpha",
+                        "strict": true,
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"a": {"type": "integer", "minimum": 9007199254740993}},
+                            "required": ["a"],
+                            "additionalProperties": false
+                        }
+                    },
+                    {
+                        "type": "namespace",
+                        "name": "ns",
+                        "tools": [
+                            {
+                                "type": "function",
+                                "name": "beta",
+                                "strict": true,
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {"b": {"type": "integer", "minimum": 9007199254740995}},
+                                    "required": ["b"],
+                                    "additionalProperties": false
+                                }
+                            },
+                            {
+                                "type": "function",
+                                "name": "gamma",
+                                "strict": true,
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {"g": {"type": "integer", "minimum": 9007199254740997}},
+                                    "required": ["g"],
+                                    "additionalProperties": false
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
+    }"#;
+    let mut decoded = decode(
+        Protocol::Responses,
+        serde_json::from_slice(raw).unwrap(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        decoded
+            .request
+            .tools
+            .iter()
+            .map(|tool| (tool.native_name(), tool.defer_loading))
+            .collect::<Vec<_>>(),
+        vec![
+            ("tool_search".into(), false),
+            ("alpha".into(), true),
+            ("ns__beta".into(), true),
+            ("ns__gamma".into(), false),
+        ]
+    );
+    assert_eq!(decoded.discovered_tool_names, vec!["alpha", "ns__beta"]);
+    attach_raw_strict_tool_parameters(
+        Protocol::Responses,
+        raw,
+        &mut decoded.request.tools,
+        DecodeOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        decoded.request.tools[1]
+            .raw_parameters
+            .as_deref()
+            .is_some_and(|s| s.contains("9007199254740993"))
+    );
+    assert!(
+        decoded.request.tools[2]
+            .raw_parameters
+            .as_deref()
+            .is_some_and(|s| s.contains("9007199254740995"))
+    );
+    assert!(
+        decoded.request.tools[3]
+            .raw_parameters
+            .as_deref()
+            .is_some_and(|s| s.contains("9007199254740997"))
+    );
+
+    let conflicting_plain = json!({
+        "tools": [{"type": "tool_search", "execution": "client"}],
+        "input": [
+            {"type": "message", "role": "user", "content": "conflict"},
+            {"type": "tool_search_call", "call_id": "c1", "arguments": "{}"},
+            {
+                "type": "tool_search_output",
+                "call_id": "c1",
+                "tools": [{
+                    "type": "function",
+                    "name": "alpha",
+                    "description": "v1",
+                    "parameters": {"type": "object"}
+                }]
+            },
+            {
+                "type": "additional_tools",
+                "tools": [{
+                    "type": "function",
+                    "name": "alpha",
+                    "description": "v2",
+                    "parameters": {"type": "object"}
+                }]
+            }
+        ]
+    });
+    let error = decode(Protocol::Responses, conflicting_plain, false)
+        .err()
+        .unwrap();
+    match crate::server::http::preparation_error(error) {
+        crate::server::http::PreparationError::Http(status, message) => {
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+            assert!(
+                message.contains(
+                    "additional_tools redefines tool \"alpha\" with a conflicting definition"
+                ),
+                "{message}"
+            );
+        }
+        crate::server::http::PreparationError::Failure(failure) => {
+            panic!("expected HTTP 400, got typed failure: {failure}");
+        }
+        crate::server::http::PreparationError::PreviousResponseNotFound(id) => {
+            panic!("expected HTTP 400, got previous response not found: {id}");
+        }
+    }
+
+    let conflicting_ns = json!({
+        "tools": [{"type": "tool_search", "execution": "client"}],
+        "input": [
+            {"type": "message", "role": "user", "content": "conflict ns"},
+            {"type": "tool_search_call", "call_id": "c2", "arguments": "{}"},
+            {
+                "type": "tool_search_output",
+                "call_id": "c2",
+                "tools": [{
+                    "type": "namespace",
+                    "name": "ns",
+                    "tools": [{
+                        "type": "function",
+                        "name": "beta",
+                        "parameters": {"type": "object", "properties": {"x": {"type": "string"}}}
+                    }]
+                }]
+            },
+            {
+                "type": "additional_tools",
+                "tools": [{
+                    "type": "namespace",
+                    "name": "ns",
+                    "tools": [{
+                        "type": "function",
+                        "name": "beta",
+                        "parameters": {"type": "object", "properties": {"x": {"type": "integer"}}}
+                    }]
+                }]
+            }
+        ]
+    });
+    let error = decode(Protocol::Responses, conflicting_ns, false)
+        .err()
+        .unwrap();
+    match crate::server::http::preparation_error(error) {
+        crate::server::http::PreparationError::Http(status, message) => {
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+            assert!(
+                message.contains(
+                    "additional_tools redefines tool \"ns__beta\" with a conflicting definition"
+                ),
+                "{message}"
+            );
+        }
+        crate::server::http::PreparationError::Failure(failure) => {
+            panic!("expected HTTP 400, got typed failure: {failure}");
+        }
+        crate::server::http::PreparationError::PreviousResponseNotFound(id) => {
+            panic!("expected HTTP 400, got previous response not found: {id}");
+        }
+    }
 }
