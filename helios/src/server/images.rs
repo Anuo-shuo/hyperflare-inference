@@ -3051,6 +3051,8 @@ pub(crate) mod tests {
             iteration_bounds: None,
             video_outputs: Vec::new(),
             audio_outputs: Vec::new(),
+            embedding_dim: None,
+            score_dim: None,
             speech: None,
             image_outputs: variants
                 .iter()

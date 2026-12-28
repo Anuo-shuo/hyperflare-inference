@@ -10,6 +10,8 @@ mod config;
 pub(crate) mod continuations;
 mod dashboard;
 pub(crate) mod diffusion_runtime;
+mod embeddings;
+pub(crate) mod encode_runtime;
 pub mod grpc;
 mod http;
 mod images;
@@ -28,6 +30,7 @@ mod logprobs;
 mod protocol;
 mod request;
 pub use request::{PreparedRequest, prepare as prepare_request};
+mod rerank;
 mod responses;
 mod runtime;
 mod stops;
@@ -35,6 +38,7 @@ mod audio;
 mod tokenize;
 mod videos;
 mod websocket;
+mod zero_kv_sleep;
 #[cfg(feature = "runtime-core")]
 mod session;
 #[cfg(feature = "runtime-core")]
@@ -47,6 +51,10 @@ pub use dashboard::view;
 pub use diffusion_runtime::{
     DecodedAudio, DecodedImage, DecodedVideo, DiffusionEvent, DiffusionGeneration,
     DiffusionRequest, DiffusionRuntime,
+};
+pub use encode_runtime::{
+    EncodeBucket, EncodeCatalog, EncodeItem, EncodeOutputPort, EncodeOutputSelection,
+    EncodeRequest, EncodeResponse, EncodeRuntime, EncodeTicket,
 };
 pub use videos::{VideoJobError, VideoJobRecord, VideoJobStatus};
 pub use metrics::Snapshot;
@@ -222,6 +230,7 @@ pub(crate) enum ServingRuntime {
         grammar: Option<Arc<crate::grammar::GrammarCompiler>>,
     },
     Diffusion(Arc<DiffusionRuntime>),
+    Encode(Arc<EncodeRuntime>),
 }
 
 impl ServingRuntime {
@@ -229,7 +238,14 @@ impl ServingRuntime {
     pub(crate) fn as_text(&self) -> Option<&Arc<ModelRuntime>> {
         match self {
             Self::Text { model, .. } => Some(model),
-            Self::Diffusion(_) => None,
+            Self::Diffusion(_) | Self::Encode(_) => None,
+        }
+    }
+
+    pub(crate) fn encode_runtime(&self) -> Option<&Arc<EncodeRuntime>> {
+        match self {
+            Self::Encode(runtime) => Some(runtime),
+            Self::Text { .. } | Self::Diffusion(_) => None,
         }
     }
 
@@ -237,6 +253,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.config(),
             Self::Diffusion(diffusion) => diffusion.config(),
+            Self::Encode(encode) => encode.config(),
         }
     }
 
@@ -244,6 +261,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.healthy(),
             Self::Diffusion(diffusion) => diffusion.healthy(),
+            Self::Encode(encode) => encode.healthy(),
         }
     }
 
@@ -251,6 +269,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.metrics(),
             Self::Diffusion(diffusion) => diffusion.metrics(),
+            Self::Encode(encode) => encode.metrics(),
         }
     }
 
@@ -258,6 +277,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.metrics_handle(),
             Self::Diffusion(diffusion) => diffusion.metrics_handle(),
+            Self::Encode(encode) => encode.metrics().clone(),
         }
     }
 
@@ -265,6 +285,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.persistent_worker_snapshot(),
             Self::Diffusion(diffusion) => diffusion.persistent_worker_snapshot(),
+            Self::Encode(encode) => encode.persistent_worker_snapshot(),
         }
     }
 
@@ -276,13 +297,14 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.attach_async_transfers(channels),
             Self::Diffusion(diffusion) => diffusion.attach_async_transfers(channels),
+            Self::Encode(encode) => encode.attach_async_transfers(channels),
         }
     }
 
     fn input_store(&self) -> Option<&flare_selene::input::InputStore> {
         match self {
             Self::Text { model, .. } => model.input_store(),
-            Self::Diffusion(_) => None,
+            Self::Diffusion(_) | Self::Encode(_) => None,
         }
     }
 
@@ -290,6 +312,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.diffusion_catalog(),
             Self::Diffusion(diffusion) => Some(diffusion.catalog()),
+            Self::Encode(_) => None,
         }
     }
 
@@ -297,6 +320,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.request_stop(),
             Self::Diffusion(diffusion) => diffusion.request_stop(),
+            Self::Encode(encode) => encode.request_stop(),
         }
     }
 
@@ -304,6 +328,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.wait(timeout),
             Self::Diffusion(diffusion) => diffusion.wait(timeout),
+            Self::Encode(encode) => encode.wait(timeout),
         }
     }
 
@@ -311,6 +336,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.close(),
             Self::Diffusion(diffusion) => diffusion.close(),
+            Self::Encode(encode) => encode.close(),
         }
     }
 
@@ -318,6 +344,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.attach_sleep_controller(controller),
             Self::Diffusion(diffusion) => diffusion.attach_sleep_controller(controller),
+            Self::Encode(encode) => encode.attach_sleep_controller(controller),
         }
     }
 
@@ -325,6 +352,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.sleep_status(),
             Self::Diffusion(diffusion) => diffusion.sleep_status(),
+            Self::Encode(encode) => encode.sleep_status(),
         }
     }
 
@@ -332,6 +360,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.sleep_or_transitioning(),
             Self::Diffusion(diffusion) => diffusion.sleep_or_transitioning(),
+            Self::Encode(encode) => encode.sleep_or_transitioning(),
         }
     }
 
@@ -339,6 +368,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.has_sleep_controller(),
             Self::Diffusion(diffusion) => diffusion.has_sleep_controller(),
+            Self::Encode(encode) => encode.has_sleep_controller(),
         }
     }
 
@@ -346,6 +376,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.default_sleep_level(),
             Self::Diffusion(diffusion) => diffusion.default_sleep_level(),
+            Self::Encode(encode) => encode.default_sleep_level(),
         }
     }
 
@@ -353,6 +384,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.validate_sleep(level),
             Self::Diffusion(diffusion) => diffusion.validate_sleep(level),
+            Self::Encode(encode) => encode.validate_sleep(level),
         }
     }
 
@@ -360,6 +392,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.sleep(level, timeout),
             Self::Diffusion(diffusion) => diffusion.sleep(level, timeout),
+            Self::Encode(encode) => encode.sleep(level, timeout),
         }
     }
 
@@ -375,6 +408,7 @@ impl ServingRuntime {
                 Ok(())
             }
             Self::Diffusion(diffusion) => diffusion.validate_wake(),
+            Self::Encode(encode) => encode.validate_wake(),
         }
     }
 
@@ -382,15 +416,16 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.wake_up(),
             Self::Diffusion(diffusion) => diffusion.wake_up(),
+            Self::Encode(encode) => encode.wake_up(),
         }
     }
 
     fn reset_cache(&self) -> Result<CacheResetReport> {
         match self {
             Self::Text { model, .. } => model.reset_cache(),
-            Self::Diffusion(_) => Err(Error::admission(
+            Self::Diffusion(_) | Self::Encode(_) => Err(Error::admission(
                 AdmissionError::Feature,
-                "prefix cache reset is not supported for diffusion-only runtimes",
+                "prefix cache reset is not supported for zero-KV runtimes",
             )),
         }
     }
@@ -709,12 +744,12 @@ impl HttpState {
                 model,
                 grammar: Some(grammar),
             } => Ok((model, grammar)),
-            ServingRuntime::Text { grammar: None, .. } | ServingRuntime::Diffusion(_) => {
-                Err(Error::admission(
-                    AdmissionError::Feature,
-                    "text generation is not supported by this model core",
-                ))
-            }
+            ServingRuntime::Text { grammar: None, .. }
+            | ServingRuntime::Diffusion(_)
+            | ServingRuntime::Encode(_) => Err(Error::admission(
+                AdmissionError::Feature,
+                "text generation is not supported by this model core",
+            )),
         }
     }
 
@@ -728,7 +763,7 @@ impl HttpState {
         match &self.runtime {
             ServingRuntime::Diffusion(_) => Ok(()),
             ServingRuntime::Text { model, .. } if model.supports_diffusion() => Ok(()),
-            ServingRuntime::Text { .. } => Err(Error::admission(
+            ServingRuntime::Text { .. } | ServingRuntime::Encode(_) => Err(Error::admission(
                 AdmissionError::Feature,
                 "image generation is not supported by this model core",
             )),
@@ -759,6 +794,10 @@ impl HttpState {
         match &self.runtime {
             ServingRuntime::Diffusion(diffusion) => diffusion.generate(requests),
             ServingRuntime::Text { model, .. } => model.generate_diffusion(requests),
+            ServingRuntime::Encode(_) => Err(Error::admission(
+                AdmissionError::Feature,
+                "image generation is not supported by this model core",
+            )),
         }
     }
 
@@ -772,7 +811,7 @@ impl HttpState {
         match &self.runtime {
             ServingRuntime::Diffusion(_) => Ok(()),
             ServingRuntime::Text { model, .. } if model.supports_diffusion() => Ok(()),
-            ServingRuntime::Text { .. } => Err(Error::admission(
+            ServingRuntime::Text { .. } | ServingRuntime::Encode(_) => Err(Error::admission(
                 AdmissionError::Feature,
                 "video generation is not supported by this model core",
             )),
@@ -787,6 +826,12 @@ impl HttpState {
         let mut gens = match &self.runtime {
             ServingRuntime::Diffusion(diffusion) => diffusion.generate(vec![request])?,
             ServingRuntime::Text { model, .. } => model.generate_diffusion(vec![request])?,
+            ServingRuntime::Encode(_) => {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "video generation is not supported by this model core",
+                ));
+            }
         };
         gens.pop().ok_or_else(|| {
             Error::execution(
@@ -983,15 +1028,21 @@ impl Server {
             return Err("invalid HTTP admission limits".into());
         }
         let manifest_has_diffusion = manifest.graphs.iter().any(|g| g.kind.is_diffusion());
+        let manifest_has_encode = manifest.graphs.iter().any(|g| g.kind.is_encode());
         let manifest_has_text = manifest.graphs.iter().any(|g| g.kind.is_text_forward());
         let has_diffusion = model.contract.has_diffusion();
+        let has_encode = model.contract.has_encode();
         let has_text = model.contract.has_text();
-        if manifest_has_diffusion != has_diffusion || manifest_has_text != has_text {
+        if manifest_has_diffusion != has_diffusion
+            || manifest_has_encode != has_encode
+            || manifest_has_text != has_text
+        {
             return Err(
                 "execution manifest graph families must match prepared contract modalities".into(),
             );
         }
-        let diffusion_only = has_diffusion && !has_text;
+        let diffusion_only = has_diffusion && !has_text && !has_encode;
+        let encode_only = has_encode && !has_text && !has_diffusion;
         let mut capabilities =
             crate::model::CoreCapabilities::from_contract(&model.contract, &manifest)?;
         let images = probe_video_input_capabilities(
@@ -1073,7 +1124,17 @@ impl Server {
         // SAFETY: The caller grants exclusive graph/storage access and retains
         // their owners until drain. This server propagates that obligation to the
         // native worker and reports uncertain drain through StartFailure or close.
-        let runtime = if diffusion_only {
+        let runtime = if encode_only {
+            let _ = graph_cost_cache;
+            ServingRuntime::Encode(Arc::new(unsafe {
+                EncodeRuntime::start_retaining_drain(
+                    manifest,
+                    model,
+                    config.queue_capacity,
+                    peers,
+                )?
+            }))
+        } else if diffusion_only {
             let _ = graph_cost_cache;
             ServingRuntime::Diffusion(Arc::new(unsafe {
                 DiffusionRuntime::start_retaining_drain(
@@ -1513,6 +1574,9 @@ pub(crate) fn router(state: Arc<HttpState>, served_names: &[String], max_body_by
         .add_service(prefill_grpc::service(state.clone()));
     let authed = Router::new()
         .merge(models::router_with_catalog(model_catalog.clone()))
+        .route("/v1/embeddings", post(embeddings::create).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route("/v1/rerank", post(rerank::create).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route("/rerank", post(rerank::create).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/images/generations", post(images::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/images/edits", post(images::edit).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/tokenize", post(tokenize::handle).layer(Extension(tokenizer_names)).layer(middleware::from_fn_with_state(state.clone(), admit_http)))

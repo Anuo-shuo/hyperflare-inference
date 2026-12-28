@@ -1364,6 +1364,17 @@ def _diagnostic_options(prepared, options):
     from ignition.components.capacity import request_capacity
 
     model = getattr(prepared, "model", prepared)
+    if model.server_config.get("pages", 0) == 0:
+        if model.server_config.get("state_rows", 0) == 0:
+            return {**options, "pages": 0, "snapshots": 0}
+        rows, _pages = model.buffers["memory_capacity"].cpu().tolist()
+        graphs = model.server_config["model_contract"]["graphs"]
+        execution_rows = request_capacity(model.max_active) * max(
+            graph["state_rows_per_request"] for graph in graphs
+        )
+        if rows <= execution_rows:
+            raise PreparationError("diagnostic backing cannot hold the prepared request concurrency")
+        return {**options, "pages": 0, "snapshots": 0}
     rows, pages = model.buffers["memory_capacity"].cpu().tolist()
     graphs = model.server_config["model_contract"]["graphs"]
     execution_rows = request_capacity(model.max_active) * max(graph["state_rows_per_request"] for graph in graphs)
