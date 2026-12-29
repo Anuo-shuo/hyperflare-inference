@@ -389,11 +389,9 @@
     recorded alongside the maintainer decision on pinned-revision payload
     trust (issue #126).
 
-[ ] Implement serving routes for `VIDEO_RGB_U8` and standalone `AUDIO_PCM_F32`
-    (without a co-emitted `VIDEO_NV12_U8` track). Close each modality when
-    implemented, covered by scheduler/API and lifecycle tests, and the
-    corresponding `designed, not implemented` marker in helios/model-contract.md
-    is removed.
+[ ] Implement serving routes for `VIDEO_RGB_U8`. Close when implemented,
+    covered by scheduler/API and lifecycle tests, and the corresponding
+    `designed, not implemented` marker in helios/model-contract.md is removed.
 
 [ ] Qualify zero-recapture VMM GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`,
     `--sleep-on-idle`, and `--wake-on-request`) for pure-diffusion runtimes
