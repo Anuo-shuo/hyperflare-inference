@@ -3146,6 +3146,7 @@ pub(crate) mod tests {
             embedding_dim: None,
             score_dim: None,
             speech: None,
+            transcription: None,
             image_outputs: variants
                 .iter()
                 .enumerate()

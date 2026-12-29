@@ -42,6 +42,14 @@ from .serve import (
 )
 
 
+def _rebuild_server_options(configuration, model, plan, prepared, manifest) -> dict:
+    """Build export server options for a rebuilt core while preserving audio-input body headroom."""
+    options = _server_options(configuration, model, plan, prepared=prepared)
+    options.pop("api_key", None)
+    options["preparation_manifest"] = manifest
+    return options
+
+
 class _RebuildHostConfiguration:
     """Expose only host-local preparation limits so source-core parameters stay inherited."""
 
@@ -847,9 +855,7 @@ def rebuild(args) -> int:
                 with prepared:
                     usage = model.recipe.usage(prepared)
                     _keep_reserve(plan, usage)
-                    options = _server_options(configuration, model, plan)
-                    options.pop("api_key", None)
-                    options["preparation_manifest"] = manifest
+                    options = _rebuild_server_options(configuration, model, plan, prepared, manifest)
                     if multi_host:
                         with phase(progress, "Export rebuilt cores", live=False) as stage:
                             try:
