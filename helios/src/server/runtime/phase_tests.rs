@@ -196,14 +196,10 @@ impl Fixture {
             self.config.limits,
             crate::model::scheduler_capabilities_with_manifest(&self.config, manifest).unwrap(),
         ).unwrap();
-        let mut graphs = manifest.graphs.clone();
-        for graph in &mut graphs {
-            graph.estimated_duration_ns = 1000;
-        }
         scheduler
             .advance_to(super::super::observation::monotonic_ns())
             .unwrap();
-        scheduler.measured_graph_durations(&graphs).unwrap();
+        scheduler.measured_graph_durations(&manifest.graphs).unwrap();
         let (_admin_tx, admin_rx) = mpsc::channel();
         let mut worker = Worker::new(
             &self.config,
