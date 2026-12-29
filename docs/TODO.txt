@@ -187,6 +187,12 @@
     callbacks in external recipe packages (`hyperflare-recipes`) consuming
     `PreparedWeightImporter`. See runtime-core-design.md.
 
+[ ] Qualify pageable single-rank disk intake on <= 16 GiB integrated hosts
+    under concurrent SM87 serving: check raw and CPU-compressed checkpoint
+    contents after restart, store and restore progress under contention, and
+    decode latency against the isolation thresholds in prefix-cache-offload.md.
+    Close when concurrent SM87 serving passes those checks.
+
 [ ] Complete remaining host offload isolation measurements (discrete PCIe
     single-host and multi-rank TP runs with qualify/host_cache_isolation.py in
     local-inference-lab/hyperflare-recipes, plus a matched decode-under-inbound
