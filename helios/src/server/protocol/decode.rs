@@ -5149,6 +5149,7 @@ SOURCE: /[\s\S]+/
             prefix_boundary: None,
             image_tokens: None,
             speech: None,
+            transcription: None,
             reasoning_effort: None,
             encode: None,
         };

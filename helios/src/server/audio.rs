@@ -4,17 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-<<<<<<< HEAD
 //! OpenAI & vLLM-Omni Audio HTTP API (`/v1/audio/speech`, `/v1/audio/voices`,
 //! `/v1/audio/transcriptions`, `/v1/audio/translations`) backed by autoregressive
-//! `AUDIO_PCM_F32` streaming, `AUDIO_ENCODE` input graphs, and a filesystem voice store.
-||||||| 73a95ac8c
-//! OpenAI & vLLM-Omni Speech HTTP API (`/v1/audio/speech`, `/v1/audio/voices`)
-//! backed by autoregressive `AUDIO_PCM_F32` streaming and a filesystem voice store.
-=======
-//! OpenAI & vLLM-Omni Speech HTTP API (`/v1/audio/speech`, `/v1/audio/voices`)
-//! backed by autoregressive or standalone diffusion `AUDIO_PCM_F32` outputs and a filesystem voice store.
->>>>>>> origin_main
+//! or standalone diffusion `AUDIO_PCM_F32` outputs, `AUDIO_ENCODE` input graphs,
+//! and a filesystem voice store.
 
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
@@ -1448,6 +1441,7 @@ async fn handle_diffusion_speech(
         total_steps,
         seed,
         core_parameters,
+        partial_images: 0,
     })?;
 
     let expected_sr = audio_variant.sample_rate;
@@ -1472,7 +1466,9 @@ async fn handle_diffusion_speech(
                     decoded = Some(audio);
                     break;
                 }
-                DiffusionEvent::Completed(_) | DiffusionEvent::CompletedVideo(_) => {
+                DiffusionEvent::Completed(_)
+                | DiffusionEvent::CompletedVideo(_)
+                | DiffusionEvent::Preview { .. } => {
                     return Err(Error::execution(
                         ExecutionError::Completion,
                         "diffusion audio generation received unexpected non-audio output",
@@ -1573,7 +1569,9 @@ async fn handle_diffusion_speech(
                         }
                         break;
                     }
-                    DiffusionEvent::Completed(_) | DiffusionEvent::CompletedVideo(_) => {
+                    DiffusionEvent::Completed(_)
+                    | DiffusionEvent::CompletedVideo(_)
+                    | DiffusionEvent::Preview { .. } => {
                         terminal = true;
                         let payload = json!({
                             "type": "error",
@@ -1643,7 +1641,9 @@ async fn handle_diffusion_speech(
                     }
                     break;
                 }
-                DiffusionEvent::Completed(_) | DiffusionEvent::CompletedVideo(_) => {
+                DiffusionEvent::Completed(_)
+                | DiffusionEvent::CompletedVideo(_)
+                | DiffusionEvent::Preview { .. } => {
                     finished = true;
                     yield Err(std::io::Error::other(
                         "diffusion audio generation received unexpected non-audio output",
@@ -7018,7 +7018,6 @@ mod tests {
         assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
         server.shutdown();
     }
-<<<<<<< HEAD
 
     #[tokio::test]
     async fn stalled_transcription_body_returns_request_timeout() {
@@ -7073,8 +7072,6 @@ mod tests {
         assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
         server.shutdown();
     }
-||||||| 73a95ac8c
-=======
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn diffusion_audio_speech_http_discovery_formats_streaming_rejections_and_cancel() {
@@ -7446,5 +7443,4 @@ mod tests {
         assert!(shutdown.drained);
         assert!(shutdown.error.is_none());
     }
->>>>>>> origin_main
 }

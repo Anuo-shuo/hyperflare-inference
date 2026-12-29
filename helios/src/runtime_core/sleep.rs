@@ -4321,6 +4321,7 @@ mod tests {
                     relocations: Vec::new(),
                     capacity_target: None,
                     tuning_output_spans: Vec::new(),
+                    cold_wake: None,
                 })
             } else {
                 None

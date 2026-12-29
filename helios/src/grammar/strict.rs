@@ -10032,6 +10032,7 @@ SOURCE: /[\s\S]+/
                     })
                     .collect(),
             },
+            structured_allows_tools: false,
         });
         let mut events = Vec::new();
         let mut pending = Vec::new();

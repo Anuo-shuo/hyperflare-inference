@@ -836,7 +836,7 @@ pub(super) fn compact_cache_layouts(
                 .values()
                 .map(|a| (a.address, a.mappings.len() as u64))
                 .collect();
-            (rank.integrated, &rank.peer_readers, fixed)
+            (rank.is_unified(), &rank.peer_readers, fixed)
         })
         .collect();
     compact_cache_layouts_with_readers(

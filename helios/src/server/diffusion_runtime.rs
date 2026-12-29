@@ -6299,6 +6299,7 @@ pub(crate) mod tests {
                         break;
                     }
                     DiffusionEvent::CompletedVideo(_) => panic!("unexpected video"),
+                    DiffusionEvent::CompletedAudio(_) => panic!("unexpected audio"),
                     DiffusionEvent::Error(e) => panic!("unexpected error: {e}"),
                 }
             }
@@ -6530,6 +6531,7 @@ pub(crate) mod tests {
                     total_steps: 2,
                     seed: 1,
                     core_parameters: BTreeMap::new(),
+                    partial_images: 0,
                 }],
             ),
             Err(Error::Admission(AdmissionError::Invalid(_)))
@@ -6547,6 +6549,7 @@ pub(crate) mod tests {
                     total_steps: 2,
                     seed: 1,
                     core_parameters: BTreeMap::new(),
+                    partial_images: 0,
                 }],
             ),
             Err(Error::Admission(AdmissionError::Invalid(_)))
@@ -6596,6 +6599,7 @@ pub(crate) mod tests {
                 total_steps: 2,
                 seed: 7,
                 core_parameters: BTreeMap::new(),
+                partial_images: 0,
             }])
             .unwrap();
         let mut handle = gens.pop().unwrap();
@@ -6611,7 +6615,9 @@ pub(crate) mod tests {
                     decoded = Some(audio);
                     break;
                 }
-                DiffusionEvent::Completed(_) | DiffusionEvent::CompletedVideo(_) => {
+                DiffusionEvent::Completed(_)
+                | DiffusionEvent::CompletedVideo(_)
+                | DiffusionEvent::Preview { .. } => {
                     panic!("unexpected non-audio completion")
                 }
                 DiffusionEvent::Error(err) => panic!("unexpected diffusion audio error: {err}"),
@@ -6636,6 +6642,7 @@ pub(crate) mod tests {
                 total_steps: 2,
                 seed: 9,
                 core_parameters: BTreeMap::new(),
+                partial_images: 0,
             }])
             .unwrap()
             .pop()
@@ -6654,6 +6661,7 @@ pub(crate) mod tests {
                 total_steps: 2,
                 seed: 11,
                 core_parameters: BTreeMap::new(),
+                partial_images: 0,
             }])
             .unwrap()
             .pop()
