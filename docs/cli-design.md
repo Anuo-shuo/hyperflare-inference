@@ -482,13 +482,14 @@ classes outside the serving policy engine:
   to `memory`.
 - `unified_shared`: unified-DRAM workstations shared with an interactive
   desktop (Windows integrated SM121, such as RTX Spark). When `--memory-limit`
-  is omitted, automatic serving caps combined GPU and host serving allocations
-  at `min(50% of CUDA-visible total memory, available unified DRAM after
-  reserves, obtainable Windows commit)`, caps automatic concurrency at
-  `min(max_active, 4)`, and resolves `--kv-cache-limit auto` to `shared`
+  is omitted, the combined GPU and host budget starts at half of installed
+  RAM, capped at 80% of initially free unified memory. Available unified
+  DRAM after reserves and obtainable Windows commit bound every budget. Flare caps
+  automatic concurrency at `min(max_active, 4)` and resolves
+  `--kv-cache-limit auto` to `shared`
   (`max_sequence_tokens + (active - 1) * min(max_sequence_tokens, 32,768)`
-  tokens plus private draft pages) so small models do not pin the entire 50%
-  ceiling at startup. Passing `--memory-limit greedy` or a numeric
+  tokens plus private draft pages) so small models do not pin the entire
+  budget at startup. Passing `--memory-limit greedy` or a numeric
   `--memory-limit` promotes concurrency and `--kv-cache-limit auto` resolution
   to `unified_dedicated` (`min(max_active, 8)` and `memory`).
 
@@ -543,14 +544,31 @@ retry. Prefix checkpoints borrow shared KV backing under shared eviction
 policy in all modes.
 
 On RTX Spark workstations running Windows (`unified_shared`, integrated SM121),
-Flare defaults to 50% of CUDA-visible unified memory. A GPU reporting 64 GiB
-gives Flare at most 32 GiB, whether other applications start before or after
-Flare. Available memory after the usual reserves and the Windows commit limit
-can reduce the budget further. The ceiling applies once across all integrated
-ranks on a host.
+the initial budget is `min(50% of installed RAM, 80% of free unified memory)`.
+Flare measures free memory before CUDA context creation and bounds it by
+CUDA-visible capacity and available Windows commit. All integrated ranks on
+the host share this budget. If Windows cannot report installed RAM, Flare
+starts at 50% of free unified memory.
+
+With 32 GiB installed, the initial budget stays at 16 GiB while at least
+20 GiB is free. With 16 GiB free, the 80% ceiling limits Flare to 12.8 GiB.
+
+Automatic single-host selection retries at the next multiple of 5% of free
+memory above the initial budget, then in five-point steps through 80%.
+If the initial choice offloads weights, Flare keeps that plan unless a
+resident deployment meets the preferred KV target without a single-request
+retry. For an explicit token target, the preferred fit includes up to 1 GiB
+for the automatic disk embedding row cache. The minimum fit still allows a
+smaller cache. Explicit embedding cache sizes take precedence.
+
+If nothing fits initially, Flare tries both resident and offload
+deployments. It keeps the first usable budget for each deployment while
+looking for a multi-request fit at the preferred context. A resident plan
+meeting that target ends the search. Pinning a deployment with
+`--deployment` skips the comparison.
 
 `--memory-limit greedy` uses available memory after the usual reserves without
-the 50% shared-workstation ceiling and promotes automatic concurrency and KV
+the shared-workstation ceiling and promotes automatic concurrency and KV
 policy to `unified_dedicated`. This is the default on discrete GPUs and
 dedicated Linux unified-memory hosts, including DGX Spark. Set
 `limit = "greedy"` under `[memory]` to persist that choice. The command line
