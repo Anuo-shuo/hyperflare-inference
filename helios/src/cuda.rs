@@ -984,10 +984,12 @@ impl Stream {
 
     /// Issue one batched copy of `destinations[i] <- sources[i]` for `sizes[i]`
     /// bytes each, in stream order on both sides. Every address is a device
-    /// address, including the device alias of registered host memory. CPU
-    /// addresses of registrations are not necessarily GPU-accessible. The batch
-    /// carries at most [`BATCH_BYTES`] and [`BATCH_ENTRIES`]; larger batches and
-    /// empty entries are rejected. An empty batch issues nothing.
+    /// address, including the device alias of registered host memory
+    /// (`cuMemHostGetDevicePointer`) and CUDA VMM `HOST_NUMA`/`HOST` virtual
+    /// addresses granted device access via `cuMemSetAccess`. Raw CPU addresses
+    /// of registrations are not necessarily GPU-accessible. The batch carries
+    /// at most [`BATCH_BYTES`] and [`BATCH_ENTRIES`]; larger batches and empty
+    /// entries are rejected. An empty batch issues nothing.
     ///
     /// # Safety
     /// Every range stays valid and, for host sources, unchanged until the
