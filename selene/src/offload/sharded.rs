@@ -65,9 +65,12 @@ impl Service {
     }
 
     fn join_timeout(mut self, timeout: Duration) -> Result<()> {
-        // The agent drains before the record service can release its directory and transfers.
+        // Wait for rank zero to drain and close the pool rank agent before releasing the
+        // peer's record service directory and transfers, matching `PooledStore::close()`'s
+        // sequential `pool.close()` then `inner.close()`. Each phase gets its own `timeout`
+        // budget so a long pool shutdown drain cannot starve record-service teardown.
         if let Some(pool) = &mut self.pool {
-            if let Err(error) = pool.close() {
+            if let Err(error) = pool.wait_close(timeout) {
                 std::mem::forget(self);
                 return Err(invalid(error.to_string()));
             }
@@ -393,6 +396,9 @@ pub fn join_rank_zero(
                 )));
             }
             prepared.pool_joined = true;
+            if prepared.pool_only_mode == super::PoolOnlyMode::DirectGpu {
+                return Ok(Some("pool only, direct GPU puts".into()));
+            }
             return Ok(Some("pool only, restores only".into()));
         }
         return Ok(None);
