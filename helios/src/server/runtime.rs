@@ -2545,12 +2545,7 @@ impl ModelRuntime {
                     ) {
                         Ok(cache) => {
                             let restored = match cache.load(&mut scheduler) {
-                                Ok(n) => {
-                                    if n > 0 && log_to_stderr {
-                                        eprintln!("Scheduler graph costs restored: {n}");
-                                    }
-                                    n
-                                }
+                                Ok(n) => n,
                                 Err(error) => {
                                     if log_to_stderr {
                                         eprintln!(
