@@ -51,7 +51,7 @@ mod codec;
 mod gpu_codec;
 pub(crate) use codec::SharedGpuCodecs;
 pub(crate) use gpu_codec::GpuRankCodec;
-use crate::cuda::{Event, Stream};
+use crate::cuda::{DeviceBuffer, Event, Stream};
 
 pub use crate::cuda::{BATCH_BYTES, BATCH_ENTRIES};
 
@@ -425,6 +425,10 @@ impl<'a> TimedGate<'a> {
     }
 }
 
+fn d2h_tail_fence_applies(direction: Direction, pageable: bool) -> bool {
+    direction == Direction::Out && !pageable
+}
+
 /// Sequences one or more batched Copy Engine transfers with optional [`TimedGate`]
 /// coordination and automatic stream drain on error.
 ///
@@ -444,6 +448,8 @@ pub(super) struct GatedCopies<'a, 'g> {
     priority: super::OffloadPriority,
     lease: Option<super::copy_gate::OffloadBatchGuard<'g>>,
     pageable: Option<Direction>,
+    d2h_tail_fence: Option<&'a DeviceBuffer>,
+    d2h_tails: Vec<(u64, usize)>,
     needs_drain: bool,
 }
 
@@ -454,8 +460,17 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
         copy_gate: Option<&'a TimedGate<'g>>,
         direction: Direction,
         pageable: bool,
+        d2h_tail_fence: Option<&'a DeviceBuffer>,
     ) -> Self {
-        Self::with_lease(stream, event, copy_gate, direction, pageable, None)
+        Self::with_lease(
+            stream,
+            event,
+            copy_gate,
+            direction,
+            pageable,
+            d2h_tail_fence,
+            None,
+        )
     }
 
     pub(super) fn with_lease(
@@ -464,6 +479,7 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
         copy_gate: Option<&'a TimedGate<'g>>,
         direction: Direction,
         pageable: bool,
+        d2h_tail_fence: Option<&'a DeviceBuffer>,
         lease: Option<super::copy_gate::OffloadBatchGuard<'g>>,
     ) -> Self {
         Self {
@@ -473,8 +489,71 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
             priority: offload_priority(direction),
             lease,
             pageable: pageable.then_some(direction),
+            d2h_tail_fence: d2h_tail_fence_applies(direction, pageable)
+                .then_some(d2h_tail_fence)
+                .flatten(),
+            d2h_tails: Vec::new(),
             needs_drain: false,
         }
+    }
+
+    fn flush_d2h_tails(&mut self) -> Result<()> {
+        let tails = std::mem::take(&mut self.d2h_tails);
+        let Some(fence) = self.d2h_tail_fence else {
+            return Ok(());
+        };
+        if tails.is_empty() {
+            return Ok(());
+        }
+        let fences = crate::cuda::distinct_d2h_tail_fences(&tails, fence.ptr())?;
+        for (tail, count) in fences {
+            // SAFETY: Every recorded destination range was passed to `batch`
+            // and remains mapped until `self.event` completes; `fence` lives on
+            // `RankWorker` until stream drain.
+            unsafe {
+                crate::cuda::flush_d2h_tail_uva(self.stream, fence, tail, count)?;
+            }
+        }
+        Ok(())
+    }
+
+    unsafe fn issue_batch(
+        &mut self,
+        destinations: &[u64],
+        sources: &[u64],
+        sizes: &[usize],
+    ) -> Result<()> {
+        // Pageable addresses have no CUDA alias. The same stream and completion
+        // event protect their lifetime through the final directional copy.
+        if let Some(direction) = self.pageable {
+            crate::cuda::check_batch(destinations, sources, sizes)?;
+            for ((&dst, &src), &size) in destinations.iter().zip(sources).zip(sizes) {
+                unsafe {
+                    match direction {
+                        Direction::In => {
+                            self.stream.copy_htod_async(dst, src as *const _, size)?;
+                        }
+                        Direction::Out => {
+                            self.stream.copy_dtoh_async(dst as *mut _, src, size)?;
+                        }
+                    }
+                }
+            }
+        } else {
+            unsafe {
+                self.stream.copy_batch(destinations, sources, sizes)?;
+            }
+            if self.d2h_tail_fence.is_some() {
+                self.d2h_tails.extend(
+                    destinations
+                        .iter()
+                        .copied()
+                        .zip(sizes.iter().copied())
+                        .filter(|&(_, size)| size > 0),
+                );
+            }
+        }
+        Ok(())
     }
 
     /// # Safety
@@ -486,30 +565,6 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
         sources: &[u64],
         sizes: &[usize],
     ) -> Result<()> {
-        let issue = || -> Result<()> {
-            // Pageable addresses have no CUDA alias. The same stream and completion
-            // event protect their lifetime through the final directional copy.
-            if let Some(direction) = self.pageable {
-                crate::cuda::check_batch(destinations, sources, sizes)?;
-                for ((&dst, &src), &size) in destinations.iter().zip(sources).zip(sizes) {
-                    unsafe {
-                        match direction {
-                            Direction::In => {
-                                self.stream.copy_htod_async(dst, src as *const _, size)?;
-                            }
-                            Direction::Out => {
-                                self.stream.copy_dtoh_async(dst as *mut _, src, size)?;
-                            }
-                        }
-                    }
-                }
-            } else {
-                unsafe {
-                    self.stream.copy_batch(destinations, sources, sizes)?;
-                }
-            }
-            Ok(())
-        };
         if let Some(gate) = self.copy_gate {
             super::copy_gate::OffloadBatchGuard::release_unless_continuing(&mut self.lease, true);
             if let Some(lease) = &self.lease {
@@ -518,12 +573,16 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
                 self.lease = Some(gate.enter_offload_batch(self.priority)?);
             }
             let result = (|| -> Result<()> {
-                issue()?;
+                unsafe {
+                    self.issue_batch(destinations, sources, sizes)?;
+                }
+                self.flush_d2h_tails()?;
                 self.stream.record(self.event)?;
                 self.event.synchronize()?;
                 Ok(())
             })();
             if result.is_err() {
+                self.d2h_tails.clear();
                 drain_stream(self.stream, self.event);
             }
             super::copy_gate::OffloadBatchGuard::release_unless_continuing(
@@ -533,7 +592,9 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
             result
         } else {
             self.needs_drain = true;
-            issue()?;
+            unsafe {
+                self.issue_batch(destinations, sources, sizes)?;
+            }
             Ok(())
         }
     }
@@ -547,6 +608,7 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
         mut self,
     ) -> Result<Option<super::copy_gate::OffloadBatchGuard<'g>>> {
         if self.copy_gate.is_none() {
+            self.flush_d2h_tails()?;
             self.stream.record(self.event)?;
             self.event.synchronize()?;
         }
@@ -576,6 +638,7 @@ struct RankWorker {
     copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
     stream: Stream,
     event: Event,
+    d2h_tail_fence: Option<DeviceBuffer>,
     descriptors: Vec<Descriptor>,
     destinations: Vec<u64>,
     sources: Vec<u64>,
@@ -600,6 +663,7 @@ impl RankWorker {
     ) -> Result<Self> {
         let stream = Stream::open_lowest_priority(context, device)?;
         let event = stream.blocking_event()?;
+        let d2h_tail_fence = stream.alloc_d2h_tail_fence()?;
         let codec = decode
             .map(|counters| {
                 codec::RankCodec::new(
@@ -633,6 +697,7 @@ impl RankWorker {
             copy_gate,
             stream,
             event,
+            d2h_tail_fence,
             descriptors: Vec::with_capacity(window),
             destinations: Vec::with_capacity(BATCH_ENTRIES),
             sources: Vec::with_capacity(BATCH_ENTRIES),
@@ -659,6 +724,7 @@ impl RankWorker {
                     &self.layout,
                     &self.stream,
                     &self.event,
+                    self.d2h_tail_fence.as_ref(),
                     copy_gate,
                     job,
                     window,
@@ -686,6 +752,7 @@ impl RankWorker {
             copy_gate,
             job.direction,
             self.part.as_ref().is_some_and(RankPart::pageable),
+            self.d2h_tail_fence.as_ref(),
             initial_lease,
         );
         let mut start = 0;
@@ -3652,6 +3719,33 @@ mod tests {
                 (3, false),
                 (5, false),
                 (4, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn gated_copies_fence_selection_matches_pinned_outbound_only() {
+        assert!(!d2h_tail_fence_applies(Direction::In, false));
+        assert!(!d2h_tail_fence_applies(Direction::Out, true));
+        assert!(d2h_tail_fence_applies(Direction::Out, false));
+
+        // Adjacent descriptors in one unordered `cuMemcpyBatchAsync_v2` call or
+        // across sequential ungated batches keep separate trailing 64-byte fences.
+        let descriptors = [
+            (0x4000u64, 1024usize),
+            (0x2000, 2048),
+            (0x1000, 4096),
+            (0x8000, 512),
+            (0x9000, 0),
+        ];
+        let fences = crate::cuda::distinct_d2h_tail_fences(&descriptors, 0xdead_beef).unwrap();
+        assert_eq!(
+            fences,
+            vec![
+                (0x4000 + 1024 - crate::cuda::D2H_TAIL_FENCE_BYTES as u64, 64),
+                (0x2000 + 2048 - crate::cuda::D2H_TAIL_FENCE_BYTES as u64, 64),
+                (0x1000 + 4096 - crate::cuda::D2H_TAIL_FENCE_BYTES as u64, 64),
+                (0x8000 + 512 - crate::cuda::D2H_TAIL_FENCE_BYTES as u64, 64),
             ]
         );
     }
