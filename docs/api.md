@@ -22,7 +22,7 @@ Clients execute tools and return results in subsequent turns.
 | `GET /v1/adapters` | — | Discovered compatible signed weight-patching adapters and active cohort |
 | `POST /v1/images/generations` | Text prompt, `size` (`WxH` snapped to nearest prepared resolution or `auto`), steps, seed, format, optional `adapters`, `stream` + `partial_images` (`0..=3`) | Base64 PNG/JPEG/WebP JSON or progress/partial-image/completion SSE |
 | `POST /v1/images/edits` | Multipart (`image`/`image[]`) or JSON (`image`/`images`) input images plus text prompt, `size` (defaults to nearest prepared resolution to the first input image), steps, seed, format, optional `adapters`, `stream` + `partial_images` (`0..=3`); rejects `mask` | Base64 PNG/JPEG/WebP JSON or progress/partial-image/completion SSE |
-| `POST /v1/videos` | JSON or multipart text prompt, optional `input_reference` image (I2V), `size` (`WxH` or `auto`), `seconds`, steps, seed, `core_parameters` | Asynchronous `video` job object (`queued`) |
+| `POST /v1/videos` | JSON or multipart text prompt, optional `input_reference` image (I2V), `size` (`WxH` or `auto`), `seconds`, steps, seed, `core_parameters`, optional `adapters` | Asynchronous `video` job object (`queued`) |
 | `GET /v1/videos` / `GET /v1/videos/{id}` | Video job list or single job ID lookup | List of `video` job records or single job status/progress |
 | `GET /v1/videos/{id}/content` | Completed video ID and optional HTTP `Range` header | Streamed fast-start `video/mp4` (`200` / `206` / `416`) |
 | `DELETE /v1/videos/{id}` | Active or completed video ID | Cancels in-flight job and removes stored record/MP4 (`video.deleted`) |
@@ -1447,8 +1447,8 @@ tokenizes/echoes without GPU submission unless prompt scoring is requested.
   compatible signed adapters (`id`, `adapter_name`, `core_id`,
   `base_model_identity`, `default_scale`, `phases`, `touched_bytes`,
   `weight_bytes`, `loaded`, `active`, `active_scale`) together with the active
-  cohort (`active_cohort`). Both
-  `POST /v1/images/generations` and `POST /v1/images/edits` (JSON array or
+  cohort (`active_cohort`). `POST /v1/images/generations`,
+  `POST /v1/images/edits`, and `POST /v1/videos` (JSON array or
   multipart JSON-encoded `adapters` field) accept an optional `adapters` list of
   `{"id": "<id-or-name-or-core-id>", "scale": <finite float>}` objects (omitted
   `scale` uses the adapter's `default_scale`; an omitted or empty list selects
@@ -1505,7 +1505,8 @@ Enabled on cores whose `CoreCapabilities` declare `video` output
   `created_at`). Accepts `application/json` or `multipart/form-data` with a
   nonempty `prompt`, optional `model`, `size` (`WxH` or `"auto"`), `seconds`
   (positive number or numeric string), `seed`, `num_inference_steps`,
-  core-declared `core_parameters` (plus top-level numeric aliases), and
+  core-declared `core_parameters` (plus top-level numeric aliases), optional
+  `adapters` (JSON array or multipart JSON-encoded `adapters` field), and
   optional `input_reference` for image-to-video conditioning (file upload in
   multipart, or base64 / data URI / `{"image_url": "..."}` in JSON; requires
   `flare.video_i2v == true`, otherwise returns HTTP 400 `unsupported_feature`).

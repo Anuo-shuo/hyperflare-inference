@@ -715,6 +715,7 @@ struct DecodedVideoRequest {
     total_steps: u32,
     seed: u64,
     core_parameters: CoreParameters,
+    adapters: Vec<crate::execution::AdapterSpec>,
     input_reference: Option<images::RawImagePayload>,
 }
 
@@ -830,6 +831,7 @@ fn decode_video_object(
 
     let core_parameters =
         images::resolve_diffusion_core_parameters(&state.runtime.config().contract, object)?;
+    let adapters = super::models::parse_request_adapters(object)?;
 
     let max_encoded_bytes = state
         .images
@@ -853,6 +855,7 @@ fn decode_video_object(
         total_steps,
         seed,
         core_parameters,
+        adapters,
         input_reference,
     })
 }
@@ -939,10 +942,10 @@ async fn parse_multipart_video_request(
                 "false" => Value::Bool(false),
                 _ => Value::String(text.to_owned()),
             },
-            "core_parameters" => serde_json::from_str::<Value>(text).map_err(|e| {
+            "core_parameters" | "adapters" => serde_json::from_str::<Value>(text).map_err(|e| {
                 Error::admission(
                     AdmissionError::Invalid,
-                    format!("multipart field 'core_parameters' must be valid JSON: {e}"),
+                    format!("multipart field '{name}' must be valid JSON: {e}"),
                 )
             })?,
             _ => {
@@ -1114,6 +1117,17 @@ pub(super) async fn create(
 
     let decoded = match decode_video_object(&state, &catalog, &object, multipart_ref) {
         Ok(d) => d,
+        Err(err) => return images::rejection(&state, &req_id, "decode", err),
+    };
+
+    let adapter_controller = state.runtime.adapter_controller();
+    let cohort = match super::models::resolve_request_cohort(
+        adapter_controller.as_ref(),
+        &decoded.adapters,
+    )
+    .await
+    {
+        Ok(cohort) => cohort,
         Err(err) => return images::rejection(&state, &req_id, "decode", err),
     };
 
@@ -1368,7 +1382,7 @@ pub(super) async fn create(
         seed: decoded.seed,
         core_parameters: decoded.core_parameters,
         partial_images: 0,
-        cohort: crate::execution::AdapterCohort::base(),
+        cohort,
     };
 
     let generation = match state.generate_video_diffusion(request_payload) {
@@ -3359,5 +3373,214 @@ mod tests {
         let n = read_chunk_retrying_eintr(&mut reader, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"mp4-video-chunk");
         assert_eq!(reader.interrupts, 0);
+    }
+
+    #[tokio::test]
+    async fn video_http_supports_dynamic_adapters_json_and_multipart() {
+        use crate::execution::{
+            AdapterCohort, AdapterController, AdapterDescriptor, AdapterSpec, AdapterSwitchOutcome,
+            ResolvedAdapter,
+        };
+
+        struct FakeVideoAdapterController {
+            active: Mutex<AdapterCohort>,
+            switches: Mutex<Vec<AdapterCohort>>,
+        }
+
+        impl AdapterController for FakeVideoAdapterController {
+            fn list_adapters(&self) -> Result<Vec<AdapterDescriptor>> {
+                let active = self.active.lock().unwrap().clone();
+                let active_scale = active
+                    .entries()
+                    .iter()
+                    .find(|a| a.id == "turbo4")
+                    .map(|a| a.scale);
+                Ok(vec![AdapterDescriptor {
+                    id: "turbo4".into(),
+                    adapter_name: "turbo4".into(),
+                    core_id: "55".repeat(32),
+                    base_model_identity: "org/test-video".into(),
+                    default_scale: 1.0,
+                    phases: vec!["patch_accumulate".into()],
+                    touched_bytes: 1024,
+                    weight_bytes: 256,
+                    loaded: true,
+                    active: active_scale.is_some(),
+                    active_scale,
+                }])
+            }
+
+            fn active_cohort(&self) -> AdapterCohort {
+                self.active.lock().unwrap().clone()
+            }
+
+            fn resolve_cohort(&self, specs: &[AdapterSpec]) -> Result<AdapterCohort> {
+                let mut entries = Vec::with_capacity(specs.len());
+                for spec in specs {
+                    if spec.id != "turbo4" {
+                        return Err(Error::admission(
+                            AdmissionError::Invalid,
+                            format!("adapter '{}' not found", spec.id),
+                        ));
+                    }
+                    entries.push(ResolvedAdapter {
+                        id: "turbo4".into(),
+                        adapter_name: "turbo4".into(),
+                        core_id: [0x55; 32],
+                        scale: spec.scale.unwrap_or(1.0),
+                    });
+                }
+                AdapterCohort::from_resolved(entries)
+            }
+
+            fn apply_cohort(&self, cohort: &AdapterCohort) -> Result<AdapterSwitchOutcome> {
+                let mut active = self.active.lock().unwrap();
+                let switched = *active != *cohort;
+                if switched {
+                    self.switches.lock().unwrap().push(cohort.clone());
+                    *active = cohort.clone();
+                }
+                Ok(AdapterSwitchOutcome {
+                    switched,
+                    restored_base: switched,
+                    reloaded_bytes: 0,
+                    phases_executed: usize::from(switched && !cohort.is_base()),
+                    elapsed_ms: 0.5,
+                })
+            }
+
+            fn note_base_weights_restored(&self) {
+                *self.active.lock().unwrap() = AdapterCohort::base();
+            }
+        }
+
+        let (addr, serving, runtime, _recorded, dir) = start_video_test_server(None).await;
+
+        // Without an attached adapter controller, requesting an adapter fails closed (400).
+        let bad_body = serde_json::to_vec(&json!({
+            "prompt": "ocean storm",
+            "adapters": [{"id": "turbo4"}]
+        }))
+        .unwrap();
+        let (st, _, _) = http_call(
+            addr,
+            "POST",
+            "/v1/videos",
+            &[("Content-Type", "application/json")],
+            &bad_body,
+        )
+        .await;
+        assert_eq!(st, 400);
+
+        let controller = Arc::new(FakeVideoAdapterController {
+            active: Mutex::new(AdapterCohort::base()),
+            switches: Mutex::new(Vec::new()),
+        });
+        runtime.attach_adapter_controller(controller.clone());
+
+        // Unknown adapter and malformed multipart JSON both return 400.
+        let unknown_body = serde_json::to_vec(&json!({
+            "prompt": "ocean storm",
+            "adapters": [{"id": "missing"}]
+        }))
+        .unwrap();
+        let (st, _, _) = http_call(
+            addr,
+            "POST",
+            "/v1/videos",
+            &[("Content-Type", "application/json")],
+            &unknown_body,
+        )
+        .await;
+        assert_eq!(st, 400);
+
+        let boundary = "----flareVideoAdapterBoundary";
+        let ct = format!("multipart/form-data; boundary={boundary}");
+        let malformed_mp = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nocean storm\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"adapters\"\r\n\r\nnot-json\r\n\
+             --{boundary}--\r\n"
+        );
+        let (st, _, _) = http_call(
+            addr,
+            "POST",
+            "/v1/videos",
+            &[("Content-Type", &ct)],
+            malformed_mp.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 400);
+
+        // JSON request activates turbo4@0.75.
+        let json_body = serde_json::to_vec(&json!({
+            "prompt": "ocean storm",
+            "size": "640x360",
+            "seconds": 1,
+            "adapters": [{"id": "turbo4", "scale": 0.75}]
+        }))
+        .unwrap();
+        let (st, _, body) = http_call(
+            addr,
+            "POST",
+            "/v1/videos",
+            &[("Content-Type", "application/json")],
+            &json_body,
+        )
+        .await;
+        assert_eq!(st, 200, "body: {}", String::from_utf8_lossy(&body));
+        let rec: VideoJobRecord = serde_json::from_slice(&body).unwrap();
+        let mut completed = false;
+        for _ in 0..100 {
+            let (pst, _, pb) =
+                http_call(addr, "GET", &format!("/v1/videos/{}", rec.id), &[], &[]).await;
+            assert_eq!(pst, 200);
+            let cur: VideoJobRecord = serde_json::from_slice(&pb).unwrap();
+            if cur.status == VideoJobStatus::Completed {
+                completed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(completed, "video job {} did not complete in time", rec.id);
+        assert_eq!(controller.active_cohort().entries().len(), 1);
+        assert!((controller.active_cohort().entries()[0].scale - 0.75).abs() < 1e-5);
+
+        // Multipart request with adapters=[] switches back to base cohort.
+        let mp_body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nforest rain\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"adapters\"\r\n\r\n[]\r\n\
+             --{boundary}--\r\n"
+        );
+        let (st, _, body) = http_call(
+            addr,
+            "POST",
+            "/v1/videos",
+            &[("Content-Type", &ct)],
+            mp_body.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 200, "body: {}", String::from_utf8_lossy(&body));
+        let rec2: VideoJobRecord = serde_json::from_slice(&body).unwrap();
+        let mut completed2 = false;
+        for _ in 0..100 {
+            let (pst, _, pb) =
+                http_call(addr, "GET", &format!("/v1/videos/{}", rec2.id), &[], &[]).await;
+            assert_eq!(pst, 200);
+            let cur: VideoJobRecord = serde_json::from_slice(&pb).unwrap();
+            if cur.status == VideoJobStatus::Completed {
+                completed2 = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(completed2, "video job {} did not complete in time", rec2.id);
+        assert!(controller.active_cohort().is_base());
+        assert_eq!(controller.switches.lock().unwrap().len(), 2);
+
+        serving.abort();
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
