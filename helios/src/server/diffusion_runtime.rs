@@ -24,9 +24,9 @@ use crate::{
     AdmissionError, Error, ExecutionError, Failure, Result, Shutdown,
     cache::Fence,
     execution::{
-        Dtype, ExecutionManifest, FrameCompletion, GraphKind, PersistentWorkerDescriptor,
-        PersistentWorkerSnapshot, RankExecutor, RankPeers, SleepController, SleepLevel,
-        SleepOutcome, SleepStatus, Upload, WakeOutcome,
+        AdapterCohort, AdapterController, Dtype, ExecutionManifest, FrameCompletion, GraphKind,
+        PersistentWorkerDescriptor, PersistentWorkerSnapshot, RankExecutor, RankPeers,
+        SleepController, SleepLevel, SleepOutcome, SleepStatus, Upload, WakeOutcome,
     },
     frontend::images::{PreparedImageInput, ProcessedImages},
     model::{
@@ -728,6 +728,7 @@ pub struct DiffusionRequest {
     pub seed: u64,
     pub core_parameters: CoreParameters,
     pub partial_images: u8,
+    pub cohort: AdapterCohort,
 }
 
 /// Maximum number of intermediate preview images permitted per streaming image request.
@@ -1117,6 +1118,17 @@ pub(super) fn admit_one_diffusion(
     metrics: &super::metrics::Metrics,
     now_ns: u64,
 ) -> Result<bool> {
+    admit_one_diffusion_for_cohort(scheduler, waiting, active, metrics, now_ns, None)
+}
+
+pub(super) fn admit_one_diffusion_for_cohort(
+    scheduler: &mut RequestScheduler,
+    waiting: &mut VecDeque<IncomingDiffusion>,
+    active: &mut [Option<ActiveDiffusion>],
+    metrics: &super::metrics::Metrics,
+    now_ns: u64,
+    active_cohort: Option<&AdapterCohort>,
+) -> Result<bool> {
     scheduler.advance_to(now_ns)?;
     if !scheduler.has_available_slot() {
         return Ok(false);
@@ -1127,6 +1139,12 @@ pub(super) fn admit_one_diffusion(
             metrics.cancelled.fetch_add(1, Ordering::Relaxed);
             waiting.remove(index);
             return Ok(true);
+        }
+        if let Some(cohort) = active_cohort
+            && &waiting[index].request.cohort != cohort
+        {
+            index += 1;
+            continue;
         }
         let needs_vision = !waiting[index].request.vision_images.is_empty();
         if needs_vision && !scheduler.has_available_image_slot() {
@@ -1830,6 +1848,8 @@ struct DiffusionWorker {
     sleep_controller: Arc<OnceLock<Arc<dyn SleepController>>>,
     sleep_state: Arc<Mutex<SleepStatus>>,
     sleep_phase: Arc<AtomicU64>,
+    adapter_controller: Arc<OnceLock<Arc<dyn AdapterController>>>,
+    active_cohort: AdapterCohort,
     catalog: DiffusionCatalog,
     waiting: VecDeque<IncomingDiffusion>,
     active: Vec<Option<ActiveDiffusion>>,
@@ -1854,6 +1874,7 @@ impl DiffusionWorker {
         sleep_controller: Arc<OnceLock<Arc<dyn SleepController>>>,
         sleep_state: Arc<Mutex<SleepStatus>>,
         sleep_phase: Arc<AtomicU64>,
+        adapter_controller: Arc<OnceLock<Arc<dyn AdapterController>>>,
     ) -> Self {
         let catalog = scheduler.catalog().clone();
         let slots = catalog.state_rows;
@@ -1876,6 +1897,8 @@ impl DiffusionWorker {
             sleep_controller,
             sleep_state,
             sleep_phase,
+            adapter_controller,
+            active_cohort: AdapterCohort::base(),
             catalog,
             waiting: VecDeque::new(),
             active,
@@ -2051,18 +2074,91 @@ impl DiffusionWorker {
         )
     }
 
-    fn admit_waiting(&mut self, now_ns: u64) -> Result<bool> {
+    fn fail_waiting_cohort(&mut self, cohort: &AdapterCohort, error: &Error) {
+        let mut idx = 0;
+        while idx < self.waiting.len() {
+            if &self.waiting[idx].request.cohort == cohort {
+                let item = self.waiting.remove(idx).unwrap();
+                if !item.is_cancelled() {
+                    item.fail(error.clone());
+                    self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    fn admit_waiting<E: DiffusionExecutor>(&mut self, executor: &mut E, now_ns: u64) -> Result<bool> {
         let mut admitted_any = false;
-        while admit_one_diffusion(
+        // Admit and coalesce all waiting requests targeting the currently active cohort.
+        while admit_one_diffusion_for_cohort(
             self.scheduler.as_request_scheduler_mut(),
             &mut self.waiting,
             &mut self.active,
             &self.metrics,
             now_ns,
+            Some(&self.active_cohort),
         )? {
             admitted_any = true;
         }
-        Ok(admitted_any)
+        if self.waiting.is_empty() {
+            return Ok(admitted_any);
+        }
+        // Switching cohorts requires every active lane, image preprocessor, and in-flight
+        // GPU submission to drain completely before mutating base weights in place.
+        let drained = self.active.iter().all(Option::is_none)
+            && !self.scheduler.has_active_or_queued()
+            && self.preparing_image.is_none()
+            && executor.outstanding() == 0;
+        if !drained {
+            return Ok(admitted_any);
+        }
+        // Drop any leading cancelled items before selecting the next cohort.
+        while self.waiting.front().is_some_and(IncomingDiffusion::is_cancelled) {
+            self.waiting.pop_front();
+            self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+            admitted_any = true;
+        }
+        let Some(target) = self.waiting.front().map(|item| item.request.cohort.clone()) else {
+            return Ok(admitted_any);
+        };
+        if target == self.active_cohort {
+            return Ok(admitted_any);
+        }
+        let Some(controller) = self.adapter_controller.get().cloned() else {
+            let err = Error::admission(
+                AdmissionError::Feature,
+                "dynamic adapters are not configured for this runtime",
+            );
+            self.fail_waiting_cohort(&target, &err);
+            return Ok(true);
+        };
+        executor.synchronize_idle()?;
+        match controller.apply_cohort(&target) {
+            Ok(_outcome) => {
+                self.active_cohort = target;
+                while admit_one_diffusion_for_cohort(
+                    self.scheduler.as_request_scheduler_mut(),
+                    &mut self.waiting,
+                    &mut self.active,
+                    &self.metrics,
+                    now_ns,
+                    Some(&self.active_cohort),
+                )? {}
+                Ok(true)
+            }
+            Err(err) => {
+                if !controller.has_undrained_work() && !controller.is_poisoned() {
+                    self.active_cohort = controller.active_cohort();
+                    self.fail_waiting_cohort(&target, &err);
+                    Ok(true)
+                } else {
+                    self.fail_waiting_cohort(&target, &err);
+                    Err(err)
+                }
+            }
+        }
     }
 
     fn poll_completions<E: DiffusionExecutor>(&mut self, executor: &mut E) -> Result<bool> {
@@ -2144,11 +2240,22 @@ impl DiffusionWorker {
         executor: &mut E,
         command: DiffusionAdminCommand,
     ) -> Result<()> {
+        let prev_level = self.sleeping_level();
         let handles = self.sleep_handles();
         let mut adapter = DiffusionSleepAdapter(executor);
-        handles.handle_admin_command(&mut adapter, command, "diffusion", |exec, timeout| {
+        let result = handles.handle_admin_command(&mut adapter, command, "diffusion", |exec, timeout| {
             self.drain_for_sleep(exec.0, timeout)
-        })
+        });
+        if result.is_ok()
+            && prev_level == Some(SleepLevel::Level2)
+            && self.sleeping_level().is_none()
+        {
+            self.active_cohort = AdapterCohort::base();
+            if let Some(controller) = self.adapter_controller.get() {
+                controller.note_base_weights_restored();
+            }
+        }
+        result
     }
 
     fn drain_for_sleep<E: DiffusionExecutor>(
@@ -2196,7 +2303,7 @@ impl DiffusionWorker {
             progressed |= self.reap_cancelled();
             progressed |= self.poll_completions(executor)?;
             let now_ns = super::observation::monotonic_ns();
-            progressed |= self.admit_waiting(now_ns)?;
+            progressed |= self.admit_waiting(executor, now_ns)?;
             progressed |= self.start_image_preparation()?;
             progressed |= self.submit_ready(executor)?;
             self.update_metrics();
@@ -2282,7 +2389,7 @@ impl DiffusionWorker {
             progressed |= self.reap_cancelled();
             progressed |= self.poll_completions(executor)?;
             let now_ns = super::observation::monotonic_ns();
-            progressed |= self.admit_waiting(now_ns)?;
+            progressed |= self.admit_waiting(executor, now_ns)?;
             progressed |= self.start_image_preparation()?;
             progressed |= self.submit_ready(executor)?;
             self.update_metrics();
@@ -2348,6 +2455,7 @@ pub struct DiffusionRuntime {
     sleep_controller: Arc<OnceLock<Arc<dyn SleepController>>>,
     sleep_state: Arc<Mutex<SleepStatus>>,
     sleep_phase: Arc<AtomicU64>,
+    adapter_controller: Arc<OnceLock<Arc<dyn AdapterController>>>,
 }
 
 struct PreparedDiffusionStartup {
@@ -2498,6 +2606,8 @@ impl DiffusionRuntime {
         let sleep_controller: Arc<OnceLock<Arc<dyn SleepController>>> = Arc::new(OnceLock::new());
         let sleep_state = Arc::new(Mutex::new(SleepStatus::default()));
         let sleep_phase = Arc::new(AtomicU64::new(SLEEP_PHASE_AWAKE));
+        let adapter_controller: Arc<OnceLock<Arc<dyn AdapterController>>> =
+            Arc::new(OnceLock::new());
 
         let worker_config = config.clone();
         let worker_admission_gate = admission_gate.clone();
@@ -2508,6 +2618,7 @@ impl DiffusionRuntime {
         let worker_sleep_controller = sleep_controller.clone();
         let worker_sleep_state = sleep_state.clone();
         let worker_sleep_phase = sleep_phase.clone();
+        let worker_adapter_controller = adapter_controller.clone();
 
         let thread = thread::Builder::new()
             .name("flare-diffusion".into())
@@ -2539,6 +2650,7 @@ impl DiffusionRuntime {
                     worker_sleep_controller,
                     worker_sleep_state,
                     worker_sleep_phase,
+                    worker_adapter_controller,
                 );
                 // Narrow affinity only after RankExecutor and vision preparation have started
                 // so background workers keep the full process cpuset.
@@ -2576,6 +2688,13 @@ impl DiffusionRuntime {
                     &mut shutdown,
                     worker.sleep_controller.get(),
                 );
+                if worker
+                    .adapter_controller
+                    .get()
+                    .is_some_and(|ctrl| ctrl.has_undrained_work())
+                {
+                    shutdown.drained = false;
+                }
                 if shutdown.drained {
                     let _ = worker.scheduler.release_after_shutdown(true);
                     worker.update_metrics();
@@ -2614,6 +2733,7 @@ impl DiffusionRuntime {
                 sleep_controller,
                 sleep_state,
                 sleep_phase,
+                adapter_controller,
             }),
             result => {
                 let shutdown = match thread.join() {
@@ -2661,7 +2781,13 @@ impl DiffusionRuntime {
     }
 
     pub fn healthy(&self) -> bool {
-        if !self.healthy.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
+        if !self.healthy.load(Ordering::Acquire)
+            || self.stop.load(Ordering::Acquire)
+            || self
+                .adapter_controller
+                .get()
+                .is_some_and(|ctrl| ctrl.has_undrained_work() || ctrl.is_poisoned())
+        {
             return false;
         }
         check_transfer_health_with_phase(
@@ -2674,6 +2800,16 @@ impl DiffusionRuntime {
     /// Attach a VMM sleep/wake controller owned by the model loader (single-assignment).
     pub fn attach_sleep_controller(&self, controller: Arc<dyn SleepController>) {
         let _ = self.sleep_controller.set(controller);
+    }
+
+    /// Attach a dynamic adapter controller owned by the model loader (single-assignment).
+    pub fn attach_adapter_controller(&self, controller: Arc<dyn AdapterController>) {
+        let _ = self.adapter_controller.set(controller);
+    }
+
+    /// Return the attached dynamic adapter controller, if configured.
+    pub fn adapter_controller(&self) -> Option<Arc<dyn AdapterController>> {
+        self.adapter_controller.get().cloned()
     }
 
     /// Whether a VMM sleep controller is attached to this runtime.
@@ -3679,6 +3815,7 @@ pub(crate) mod tests {
             seed: 987_654_321,
             core_parameters,
             partial_images: 0,
+            cohort: AdapterCohort::base(),
         };
 
         // Pack Encode
@@ -3840,6 +3977,7 @@ pub(crate) mod tests {
                 seed: 7,
                 core_parameters: BTreeMap::new(),
                 partial_images: 0,
+                cohort: AdapterCohort::base(),
             }])
             .unwrap();
         let event = gens[0].events.recv().await.unwrap();
@@ -4023,6 +4161,7 @@ pub(crate) mod tests {
             seed: 42,
             core_parameters: BTreeMap::new(),
             partial_images: 0,
+            cohort: AdapterCohort::base(),
         };
         let active_edit: Vec<Option<&DiffusionRequest>> = vec![Some(&edit_req), None];
         let image_slots = vec![Some(1), None];
@@ -4070,6 +4209,7 @@ pub(crate) mod tests {
             seed: 43,
             core_parameters: BTreeMap::new(),
             partial_images: 0,
+            cohort: AdapterCohort::base(),
         };
         let active_t2i: Vec<Option<&DiffusionRequest>> = vec![Some(&t2i_req), None];
         let no_slots = vec![None, None];
@@ -4443,6 +4583,7 @@ pub(crate) mod tests {
                 seed: 51,
                 core_parameters: BTreeMap::new(),
                 partial_images: 0,
+                cohort: AdapterCohort::base(),
             }])
             .unwrap();
 
@@ -4541,6 +4682,7 @@ pub(crate) mod tests {
                 seed: 73,
                 core_parameters: BTreeMap::new(),
                 partial_images: 0,
+                cohort: AdapterCohort::base(),
             }])
             .unwrap();
         let mut t2i_decoded = None;
@@ -4629,6 +4771,7 @@ pub(crate) mod tests {
                 seed,
                 core_parameters: BTreeMap::new(),
                 partial_images: 0,
+                cohort: AdapterCohort::base(),
             }
         };
 
@@ -4797,6 +4940,7 @@ pub(crate) mod tests {
                 seed,
                 core_parameters: BTreeMap::new(),
                 partial_images: 0,
+                cohort: AdapterCohort::base(),
             }
         };
 
@@ -4943,6 +5087,7 @@ pub(crate) mod tests {
                 seed: 19,
                 core_parameters: BTreeMap::new(),
                 partial_images: 0,
+                cohort: AdapterCohort::base(),
             }])
             .unwrap();
 
@@ -5062,6 +5207,7 @@ pub(crate) mod tests {
             seed,
             core_parameters: BTreeMap::new(),
             partial_images: 0,
+            cohort: AdapterCohort::base(),
         }
     }
 
@@ -6288,6 +6434,7 @@ pub(crate) mod tests {
                     seed: 0x21,
                     core_parameters: BTreeMap::new(),
                     partial_images: 2,
+                    cohort: AdapterCohort::base(),
                 },
                 DiffusionRequest {
                     prompt_tokens: vec![3, 4],
@@ -6299,6 +6446,7 @@ pub(crate) mod tests {
                     seed: 0x42,
                     core_parameters: BTreeMap::new(),
                     partial_images: 2,
+                    cohort: AdapterCohort::base(),
                 },
             ])
             .unwrap();
@@ -6351,6 +6499,7 @@ pub(crate) mod tests {
                     seed: 0x11,
                     core_parameters: BTreeMap::new(),
                     partial_images: 2,
+                    cohort: AdapterCohort::base(),
                 }])
                 .unwrap();
             let mut saw_error = false;
@@ -6383,6 +6532,7 @@ pub(crate) mod tests {
                         seed: 0x33,
                         core_parameters: BTreeMap::new(),
                         partial_images: 2,
+                        cohort: AdapterCohort::base(),
                     },
                     DiffusionRequest {
                         prompt_tokens: vec![3, 4],
@@ -6394,6 +6544,7 @@ pub(crate) mod tests {
                         seed: 0x55,
                         core_parameters: BTreeMap::new(),
                         partial_images: 0,
+                        cohort: AdapterCohort::base(),
                     },
                 ])
                 .unwrap();
@@ -6438,6 +6589,7 @@ pub(crate) mod tests {
                 seed: 0x77,
                 core_parameters: BTreeMap::new(),
                 partial_images: 1,
+                cohort: AdapterCohort::base(),
             }])
             .unwrap();
         let mut saw_preview = false;
@@ -6662,6 +6814,7 @@ pub(crate) mod tests {
                     seed: 1,
                     core_parameters: BTreeMap::new(),
                     partial_images: 0,
+                    cohort: AdapterCohort::base(),
                 }],
             ),
             Err(Error::Admission(AdmissionError::Invalid(_)))
@@ -6680,6 +6833,7 @@ pub(crate) mod tests {
                     seed: 1,
                     core_parameters: BTreeMap::new(),
                     partial_images: 0,
+                    cohort: AdapterCohort::base(),
                 }],
             ),
             Err(Error::Admission(AdmissionError::Invalid(_)))
@@ -6730,6 +6884,7 @@ pub(crate) mod tests {
                 seed: 7,
                 core_parameters: BTreeMap::new(),
                 partial_images: 0,
+                cohort: AdapterCohort::base(),
             }])
             .unwrap();
         let mut handle = gens.pop().unwrap();
@@ -6773,6 +6928,7 @@ pub(crate) mod tests {
                 seed: 9,
                 core_parameters: BTreeMap::new(),
                 partial_images: 0,
+                cohort: AdapterCohort::base(),
             }])
             .unwrap()
             .pop()
@@ -6792,6 +6948,7 @@ pub(crate) mod tests {
                 seed: 11,
                 core_parameters: BTreeMap::new(),
                 partial_images: 0,
+                cohort: AdapterCohort::base(),
             }])
             .unwrap()
             .pop()
@@ -6809,5 +6966,269 @@ pub(crate) mod tests {
         let shutdown = runtime.close();
         assert!(shutdown.drained);
         assert!(shutdown.error.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn adapter_cohort_switches_only_after_drain_coalesces_and_recovers_on_admission_error() {
+        use crate::execution::{
+            AdapterDescriptor, AdapterSpec, AdapterSwitchOutcome, ResolvedAdapter,
+        };
+
+        struct MockAdapterController {
+            active: Mutex<AdapterCohort>,
+            switches: Mutex<Vec<AdapterCohort>>,
+            fail_core_id: Option<[u8; 32]>,
+            fail_execution_recoverable_core_id: Option<[u8; 32]>,
+            fail_poison_core_id: Option<[u8; 32]>,
+            poisoned: AtomicBool,
+            base_restored_notes: AtomicU64,
+        }
+
+        impl AdapterController for MockAdapterController {
+            fn list_adapters(&self) -> Result<Vec<AdapterDescriptor>> {
+                Ok(Vec::new())
+            }
+
+            fn resolve_cohort(&self, _requested: &[AdapterSpec]) -> Result<AdapterCohort> {
+                Ok(AdapterCohort::base())
+            }
+
+            fn active_cohort(&self) -> AdapterCohort {
+                self.active.lock().unwrap().clone()
+            }
+
+            fn apply_cohort(&self, target: &AdapterCohort) -> Result<AdapterSwitchOutcome> {
+                if let Some(fail_id) = self.fail_core_id
+                    && target.entries().iter().any(|e| e.core_id == fail_id)
+                {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        "simulated adapter digest mismatch",
+                    ));
+                }
+                if let Some(exec_id) = self.fail_execution_recoverable_core_id
+                    && target.entries().iter().any(|e| e.core_id == exec_id)
+                {
+                    // Simulate clean rollback to Base after a transient VRAM OOM / VA error.
+                    *self.active.lock().unwrap() = AdapterCohort::base();
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        "simulated transient adapter VRAM OOM rolled back to base",
+                    ));
+                }
+                if let Some(poison_id) = self.fail_poison_core_id
+                    && target.entries().iter().any(|e| e.core_id == poison_id)
+                {
+                    self.poisoned.store(true, Ordering::Release);
+                    return Err(Error::execution(
+                        ExecutionError::Drain,
+                        "simulated unrecoverable poisoned adapter switch",
+                    ));
+                }
+                let mut active = self.active.lock().unwrap();
+                if &*active == target {
+                    return Ok(AdapterSwitchOutcome {
+                        switched: false,
+                        restored_base: false,
+                        reloaded_bytes: 0,
+                        phases_executed: 0,
+                        elapsed_ms: 0.0,
+                    });
+                }
+                let restored = !active.is_base();
+                *active = target.clone();
+                self.switches.lock().unwrap().push(target.clone());
+                Ok(AdapterSwitchOutcome {
+                    switched: true,
+                    restored_base: restored,
+                    reloaded_bytes: 0,
+                    phases_executed: usize::from(!target.is_base()),
+                    elapsed_ms: 0.1,
+                })
+            }
+
+            fn note_base_weights_restored(&self) {
+                *self.active.lock().unwrap() = AdapterCohort::base();
+                self.base_restored_notes.fetch_add(1, Ordering::Relaxed);
+            }
+
+            fn has_undrained_work(&self) -> bool {
+                false
+            }
+
+            fn is_poisoned(&self) -> bool {
+                self.poisoned.load(Ordering::Acquire)
+            }
+        }
+
+        let (manifest, config) = test_diffusion_manifest_and_config(Vec::new());
+        let exec_manifest = manifest.clone();
+        let denoise_gate = Arc::new(AtomicBool::new(true));
+        let gate_exec = denoise_gate.clone();
+        let controller = Arc::new(MockAdapterController {
+            active: Mutex::new(AdapterCohort::base()),
+            switches: Mutex::new(Vec::new()),
+            fail_core_id: Some([0xee; 32]),
+            fail_execution_recoverable_core_id: Some([0xdd; 32]),
+            fail_poison_core_id: Some([0xcc; 32]),
+            poisoned: AtomicBool::new(false),
+            base_restored_notes: AtomicU64::new(0),
+        });
+        let ctrl_for_exec = controller.clone();
+
+        let runtime = DiffusionRuntime::start_with_executor(
+            &manifest,
+            config,
+            16,
+            64,
+            DiffusionPolicyConfig::default(),
+            move || {
+                let mut exec = MockDiffusionExecutor::new(
+                    exec_manifest,
+                    Arc::new(move |w, h, seed| {
+                        let tag = ctrl_for_exec
+                            .active
+                            .lock()
+                            .unwrap()
+                            .entries()
+                            .first()
+                            .map_or(0u8, |e| e.core_id[0]);
+                        vec![(seed as u8) ^ tag; (w * h * 3) as usize]
+                    }),
+                );
+                exec.hold_gates
+                    .insert(GraphKind::DiffusionDenoise, gate_exec);
+                Ok(exec)
+            },
+        )
+        .unwrap();
+        runtime.attach_adapter_controller(controller.clone());
+
+        let cohort_a = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+            id: "a".into(),
+            adapter_name: "a".into(),
+            core_id: [0x11; 32],
+            scale: 1.0,
+        }])
+        .unwrap();
+        let cohort_bad = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+            id: "bad".into(),
+            adapter_name: "bad".into(),
+            core_id: [0xee; 32],
+            scale: 1.0,
+        }])
+        .unwrap();
+        let cohort_oom = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+            id: "oom".into(),
+            adapter_name: "oom".into(),
+            core_id: [0xdd; 32],
+            scale: 1.0,
+        }])
+        .unwrap();
+        let cohort_poison = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+            id: "poison".into(),
+            adapter_name: "poison".into(),
+            core_id: [0xcc; 32],
+            scale: 1.0,
+        }])
+        .unwrap();
+
+        let make_req = |seed: u64, cohort: AdapterCohort| DiffusionRequest {
+            prompt_tokens: vec![1, 2, 3],
+            prompt_positions: Vec::new(),
+            vision_token_indices: Vec::new(),
+            vision_images: Vec::new(),
+            resolution_index: 0,
+            total_steps: 2,
+            seed,
+            core_parameters: BTreeMap::new(),
+            partial_images: 0,
+            cohort,
+        };
+
+        // Hold Base request mid-denoise while queuing two cohort_a requests + one Base request.
+        denoise_gate.store(false, Ordering::Release);
+        let mut g_base1 = runtime
+            .generate(vec![make_req(1, AdapterCohort::base())])
+            .unwrap()
+            .pop()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut g_a1 = runtime
+            .generate(vec![make_req(2, cohort_a.clone())])
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut g_a2 = runtime
+            .generate(vec![make_req(3, cohort_a.clone())])
+            .unwrap()
+            .pop()
+            .unwrap();
+        // Adapter switch must NOT occur while g_base1 is still active.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(controller.switches.lock().unwrap().is_empty());
+
+        denoise_gate.store(true, Ordering::Release);
+        let collect_first_byte = async |handle: &mut DiffusionGeneration| -> Result<u8> {
+            while let Some(ev) = handle.events.recv().await {
+                match ev {
+                    DiffusionEvent::Completed(img) => return Ok(img.bytes[0]),
+                    DiffusionEvent::Error(err) => return Err(err),
+                    _ => {}
+                }
+            }
+            Err(Error::execution(ExecutionError::Worker, "closed"))
+        };
+
+        assert_eq!(collect_first_byte(&mut g_base1).await.unwrap(), 1 ^ 0x00);
+        assert_eq!(collect_first_byte(&mut g_a1).await.unwrap(), 2 ^ 0x11);
+        assert_eq!(collect_first_byte(&mut g_a2).await.unwrap(), 3 ^ 0x11);
+        // Only ONE switch to cohort_a occurred (both cohort_a requests coalesced).
+        assert_eq!(*controller.switches.lock().unwrap(), vec![cohort_a.clone()]);
+
+        // Recoverable admission failure on cohort_bad fails only cohort_bad while keeping server healthy.
+        let mut g_bad = runtime
+            .generate(vec![make_req(4, cohort_bad)])
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(collect_first_byte(&mut g_bad).await.is_err());
+        assert!(runtime.healthy());
+
+        // Recoverable Execution error (rolled back to Base, !poisoned, !undrained) must fail only
+        // cohort_oom, sync active_cohort to Base, and keep the diffusion server alive and healthy.
+        let mut g_oom = runtime
+            .generate(vec![make_req(5, cohort_oom)])
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(matches!(
+            collect_first_byte(&mut g_oom).await,
+            Err(Error::Execution(_))
+        ));
+        assert!(runtime.healthy());
+
+        // Switching back to Base succeeds (already at Base after rollback, so no new switch needed).
+        let mut g_base2 = runtime
+            .generate(vec![make_req(6, AdapterCohort::base())])
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(collect_first_byte(&mut g_base2).await.unwrap(), 6 ^ 0x00);
+        assert_eq!(*controller.switches.lock().unwrap(), vec![cohort_a]);
+
+        // Unrecoverable poisoned failure terminates the worker and marks runtime unhealthy.
+        let mut g_poison = runtime
+            .generate(vec![make_req(7, cohort_poison)])
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(collect_first_byte(&mut g_poison).await.is_err());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!runtime.healthy());
+
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_some());
     }
 }
