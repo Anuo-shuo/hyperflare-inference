@@ -851,13 +851,29 @@ impl IncomingDiffusion {
         let _ = self.events.try_send(event);
     }
 
-    pub(super) fn fail(&self, error: Error) {
+    pub(super) fn fail(self, metrics: &super::metrics::Metrics, error: Error) {
         let mut guard = self.failure.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             *guard = Some(error.clone());
         }
         drop(guard);
+        // Increment before sending the terminal event so readers woken by
+        // `DiffusionEvent::Error` always observe the updated failure count.
+        metrics.failed.fetch_add(1, Ordering::Relaxed);
         self.emit(DiffusionEvent::Error(error));
+    }
+
+    pub(super) fn complete(self, metrics: &super::metrics::Metrics, event: DiffusionEvent) {
+        debug_assert!(matches!(
+            event,
+            DiffusionEvent::Completed(_)
+                | DiffusionEvent::CompletedVideo(_)
+                | DiffusionEvent::CompletedAudio(_)
+        ));
+        // Increment before sending the terminal event so readers woken by
+        // completion always observe the updated completion count.
+        metrics.completed.fetch_add(1, Ordering::Relaxed);
+        self.emit(event);
     }
 }
 
@@ -1068,8 +1084,8 @@ pub(super) fn reap_cancelled_diffusion(
     let mut idx = 0;
     while idx < waiting.len() {
         if waiting[idx].is_cancelled() {
-            waiting.remove(idx);
             metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+            waiting.remove(idx);
             changed = true;
         } else {
             idx += 1;
@@ -1108,8 +1124,8 @@ pub(super) fn admit_one_diffusion(
     let mut index = 0;
     while index < waiting.len() {
         if waiting[index].is_cancelled() {
-            waiting.remove(index);
             metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+            waiting.remove(index);
             return Ok(true);
         }
         let needs_vision = !waiting[index].request.vision_images.is_empty();
@@ -1151,8 +1167,10 @@ pub(super) fn admit_one_diffusion(
                 index += 1;
             }
             Err(error) => {
-                item.fail(Error::admission(AdmissionError::Invalid, error.to_string()));
-                metrics.failed.fetch_add(1, Ordering::Relaxed);
+                item.fail(
+                    metrics,
+                    Error::admission(AdmissionError::Invalid, error.to_string()),
+                );
                 return Ok(true);
             }
         }
@@ -1198,11 +1216,13 @@ pub(super) fn apply_diffusion_completion(
                 GraphKind::DiffusionDecode => "diffusion_decode",
                 _ => "diffusion",
             };
-            entry.incoming.fail(Error::execution(
-                ExecutionError::Completion,
-                format!("{stage} failed on device"),
-            ));
-            metrics.failed.fetch_add(1, Ordering::Relaxed);
+            entry.incoming.fail(
+                metrics,
+                Error::execution(
+                    ExecutionError::Completion,
+                    format!("{stage} failed on device"),
+                ),
+            );
             continue;
         }
         match event.kind {
@@ -1308,8 +1328,7 @@ pub(super) fn apply_diffusion_completion(
                             Err(err) => {
                                 let entry = active[slot].take().unwrap();
                                 let _ = scheduler.cancel_diffusion(entry.handle);
-                                entry.incoming.fail(err);
-                                metrics.failed.fetch_add(1, Ordering::Relaxed);
+                                entry.incoming.fail(metrics, err);
                             }
                         }
                     } else {
@@ -1341,21 +1360,25 @@ pub(super) fn apply_diffusion_completion(
                         .position(|out| out.buffer_name == expected_buffer)
                         .map(|idx| completion.video_outputs.swap_remove(idx));
                     let Some(encoded) = encoded else {
-                        entry.incoming.fail(Error::execution(
-                            ExecutionError::Completion,
-                            "diffusion_decode completed without bound video output",
-                        ));
-                        metrics.failed.fetch_add(1, Ordering::Relaxed);
+                        entry.incoming.fail(
+                            metrics,
+                            Error::execution(
+                                ExecutionError::Completion,
+                                "diffusion_decode completed without bound video output",
+                            ),
+                        );
                         continue;
                     };
                     let clip = match encoded.result {
                         Ok(clip) => clip,
                         Err(message) => {
-                            entry.incoming.fail(Error::execution(
-                                ExecutionError::Completion,
-                                format!("video NVENC encoding failed: {message}"),
-                            ));
-                            metrics.failed.fetch_add(1, Ordering::Relaxed);
+                            entry.incoming.fail(
+                                metrics,
+                                Error::execution(
+                                    ExecutionError::Completion,
+                                    format!("video NVENC encoding failed: {message}"),
+                                ),
+                            );
                             continue;
                         }
                     };
@@ -1364,19 +1387,20 @@ pub(super) fn apply_diffusion_completion(
                         || clip.fps != expected_res.fps()
                         || clip.frames.len() != expected_res.frames() as usize
                     {
-                        entry.incoming.fail(Error::execution(
-                            ExecutionError::Completion,
-                            "diffusion_decode video output geometry does not match requested variant",
-                        ));
-                        metrics.failed.fetch_add(1, Ordering::Relaxed);
+                        entry.incoming.fail(
+                            metrics,
+                            Error::execution(
+                                ExecutionError::Completion,
+                                "diffusion_decode video output geometry does not match requested variant",
+                            ),
+                        );
                         continue;
                     }
                     let audio = if let Some(audio_spec) = catalog.audio_output(res_idx).cloned() {
                         match extract_audio_readback(&mut completion, &audio_spec)? {
                             Ok(decoded) => Some(decoded),
                             Err(err) => {
-                                entry.incoming.fail(err);
-                                metrics.failed.fetch_add(1, Ordering::Relaxed);
+                                entry.incoming.fail(metrics, err);
                                 continue;
                             }
                         }
@@ -1386,27 +1410,28 @@ pub(super) fn apply_diffusion_completion(
                     if entry.incoming.is_cancelled() {
                         metrics.cancelled.fetch_add(1, Ordering::Relaxed);
                     } else {
-                        entry
-                            .incoming
-                            .emit(DiffusionEvent::CompletedVideo(DecodedVideo { clip, audio }));
-                        metrics.completed.fetch_add(1, Ordering::Relaxed);
+                        entry.incoming.complete(
+                            metrics,
+                            DiffusionEvent::CompletedVideo(DecodedVideo { clip, audio }),
+                        );
                     }
                     continue;
                 }
                 if expected_res.is_audio() {
                     let Some(audio_spec) = catalog.audio_output(res_idx).cloned() else {
-                        entry.incoming.fail(Error::execution(
-                            ExecutionError::Completion,
-                            "diffusion_decode audio variant lacks an audio output specification",
-                        ));
-                        metrics.failed.fetch_add(1, Ordering::Relaxed);
+                        entry.incoming.fail(
+                            metrics,
+                            Error::execution(
+                                ExecutionError::Completion,
+                                "diffusion_decode audio variant lacks an audio output specification",
+                            ),
+                        );
                         continue;
                     };
                     let decoded = match extract_audio_readback(&mut completion, &audio_spec)? {
                         Ok(decoded) => decoded,
                         Err(err) => {
-                            entry.incoming.fail(err);
-                            metrics.failed.fetch_add(1, Ordering::Relaxed);
+                            entry.incoming.fail(metrics, err);
                             continue;
                         }
                     };
@@ -1415,8 +1440,7 @@ pub(super) fn apply_diffusion_completion(
                     } else {
                         entry
                             .incoming
-                            .emit(DiffusionEvent::CompletedAudio(decoded));
-                        metrics.completed.fetch_add(1, Ordering::Relaxed);
+                            .complete(metrics, DiffusionEvent::CompletedAudio(decoded));
                     }
                     continue;
                 }
@@ -1431,11 +1455,13 @@ pub(super) fn apply_diffusion_completion(
                     .position(|out| out.buffer_name == expected_buffer)
                     .map(|idx| completion.outputs.swap_remove(idx));
                 let Some(readback) = readback else {
-                    entry.incoming.fail(Error::execution(
-                        ExecutionError::Completion,
-                        "diffusion_decode completed without bound image output readback",
-                    ));
-                    metrics.failed.fetch_add(1, Ordering::Relaxed);
+                    entry.incoming.fail(
+                        metrics,
+                        Error::execution(
+                            ExecutionError::Completion,
+                            "diffusion_decode completed without bound image output readback",
+                        ),
+                    );
                     continue;
                 };
                 let expected_shape = [
@@ -1448,23 +1474,27 @@ pub(super) fn apply_diffusion_completion(
                     || readback.shape != expected_shape
                     || readback.bytes.len() != expected_bytes
                 {
-                    entry.incoming.fail(Error::execution(
-                        ExecutionError::Completion,
-                        "diffusion_decode output layout does not match requested resolution",
-                    ));
-                    metrics.failed.fetch_add(1, Ordering::Relaxed);
+                    entry.incoming.fail(
+                        metrics,
+                        Error::execution(
+                            ExecutionError::Completion,
+                            "diffusion_decode output layout does not match requested resolution",
+                        ),
+                    );
                     continue;
                 }
                 if entry.incoming.is_cancelled() {
                     metrics.cancelled.fetch_add(1, Ordering::Relaxed);
                 } else {
-                    entry.incoming.emit(DiffusionEvent::Completed(DecodedImage {
-                        width: expected_res.width,
-                        height: expected_res.height,
-                        channels: expected_res.channels(),
-                        bytes: readback.bytes,
-                    }));
-                    metrics.completed.fetch_add(1, Ordering::Relaxed);
+                    entry.incoming.complete(
+                        metrics,
+                        DiffusionEvent::Completed(DecodedImage {
+                            width: expected_res.width,
+                            height: expected_res.height,
+                            channels: expected_res.channels(),
+                            bytes: readback.bytes,
+                        }),
+                    );
                 }
             }
             _ => {}
@@ -1526,16 +1556,14 @@ pub(super) fn fail_diffusion_queues(
 ) {
     while let Some(item) = waiting.pop_front() {
         if !item.is_cancelled() {
-            item.fail(error.clone());
-            metrics.failed.fetch_add(1, Ordering::Relaxed);
+            item.fail(metrics, error.clone());
         }
     }
     for slot in active {
         if let Some(entry) = slot.take()
             && !entry.incoming.is_cancelled()
         {
-            entry.incoming.fail(error.clone());
-            metrics.failed.fetch_add(1, Ordering::Relaxed);
+            entry.incoming.fail(metrics, error.clone());
         }
     }
 }
@@ -1953,10 +1981,10 @@ impl DiffusionWorker {
                         self.preparing_image = None;
                         let _ = self.scheduler.cancel(handle);
                         let removed = self.active[slot].take().unwrap();
-                        removed
-                            .incoming
-                            .fail(super::runtime::classify_image_preparation_error(error));
-                        self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                        removed.incoming.fail(
+                            &self.metrics,
+                            super::runtime::classify_image_preparation_error(error),
+                        );
                     }
                 }
             } else {
@@ -2211,8 +2239,7 @@ impl DiffusionWorker {
                         if item.is_cancelled() {
                             self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
                         } else {
-                            item.fail(err.clone());
-                            self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                            item.fail(&self.metrics, err.clone());
                         }
                     }
                 }
@@ -2295,8 +2322,7 @@ impl DiffusionWorker {
         while let Ok(batch) = self.receiver.try_recv() {
             for item in batch {
                 if !item.is_cancelled() {
-                    item.fail(error.clone());
-                    self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                    item.fail(&self.metrics, error.clone());
                 }
             }
         }
@@ -6434,6 +6460,109 @@ pub(crate) mod tests {
         assert!(saw_preview && saw_final);
 
         let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn terminal_diffusion_events_settle_metrics_before_delivery() {
+        let (manifest, config) = test_diffusion_manifest_and_config(Vec::new());
+
+        let exec_manifest = manifest.clone();
+        let ok_runtime = DiffusionRuntime::start_with_executor(
+            &manifest,
+            config.clone(),
+            8,
+            64,
+            DiffusionPolicyConfig::default(),
+            move || {
+                Ok(MockDiffusionExecutor::new(
+                    exec_manifest,
+                    Arc::new(|w, h, seed| vec![(seed & 0xff) as u8; (w * h * 3) as usize]),
+                ))
+            },
+        )
+        .unwrap();
+
+        for i in 1..=32u64 {
+            let mut gens = ok_runtime
+                .generate(vec![DiffusionRequest {
+                    prompt_tokens: vec![1, 2],
+                    prompt_positions: Vec::new(),
+                    vision_token_indices: Vec::new(),
+                    vision_images: Vec::new(),
+                    resolution_index: 0,
+                    total_steps: 2,
+                    seed: i,
+                    core_parameters: BTreeMap::new(),
+                    partial_images: 0,
+                }])
+                .unwrap();
+            let mut completed = false;
+            while let Some(ev) = gens[0].events.recv().await {
+                match ev {
+                    DiffusionEvent::Progress { .. } => {}
+                    DiffusionEvent::Completed(_) => {
+                        assert_eq!(ok_runtime.metrics().completed.load(Ordering::Relaxed), i);
+                        completed = true;
+                        break;
+                    }
+                    other => panic!("unexpected event on iteration {i}: {other:?}"),
+                }
+            }
+            assert!(completed);
+        }
+        let shutdown = ok_runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+
+        let fail_manifest = manifest.clone();
+        let fail_runtime = DiffusionRuntime::start_with_executor(
+            &manifest,
+            config,
+            8,
+            64,
+            DiffusionPolicyConfig::default(),
+            move || {
+                let mut exec = MockDiffusionExecutor::new(
+                    fail_manifest,
+                    Arc::new(|w, h, seed| vec![(seed & 0xff) as u8; (w * h * 3) as usize]),
+                );
+                exec.fail_on_kind = Some(GraphKind::DiffusionDenoise);
+                Ok(exec)
+            },
+        )
+        .unwrap();
+
+        for i in 1..=32u64 {
+            let mut gens = fail_runtime
+                .generate(vec![DiffusionRequest {
+                    prompt_tokens: vec![1, 2],
+                    prompt_positions: Vec::new(),
+                    vision_token_indices: Vec::new(),
+                    vision_images: Vec::new(),
+                    resolution_index: 0,
+                    total_steps: 2,
+                    seed: i,
+                    core_parameters: BTreeMap::new(),
+                    partial_images: 0,
+                }])
+                .unwrap();
+            let mut saw_error = false;
+            while let Some(ev) = gens[0].events.recv().await {
+                match ev {
+                    DiffusionEvent::Progress { .. } => {}
+                    DiffusionEvent::Error(_) => {
+                        assert_eq!(fail_runtime.metrics().failed.load(Ordering::Relaxed), i);
+                        saw_error = true;
+                        break;
+                    }
+                    other => panic!("unexpected event on failing iteration {i}: {other:?}"),
+                }
+            }
+            assert!(saw_error);
+        }
+        let shutdown = fail_runtime.close();
         assert!(shutdown.drained);
         assert!(shutdown.error.is_none());
     }
