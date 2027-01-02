@@ -33,7 +33,8 @@ jobs:
           fetch-depth: 0
       - name: Require the tagged commit on the default branch
         if: github.event_name == 'push'
-        run: git fetch --no-tags origin refs/heads/origin:refs/remotes/origin/origin
+        run: |
+          git fetch --no-tags origin refs/heads/origin:refs/remotes/origin/origin
           git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/origin
       - name: Resolve the release version
         id: version
