@@ -165,26 +165,29 @@ const SPEECH_CACHE_SALT_PREFIX: &str = "flare-speech-v1:";
 const RAW_CACHE_SALT_ESCAPE_PREFIX: &str = "flare-raw-v1:";
 pub(crate) const EPHEMERAL_HANDOFF_SALT_PREFIX: &str = "flare-ephemeral-v1:";
 
+/// Hashes the conditioning events and core parameters that go with a prompt's tokens.
+fn hash_prompt_inputs(prompt: &Prompt, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    prompt.conditioning.len().hash(hasher);
+    for event in &prompt.conditioning {
+        event.position.hash(hasher);
+        event.identity.hash(hasher);
+    }
+    prompt.core_parameters.len().hash(hasher);
+    for (name, value) in &prompt.core_parameters {
+        name.hash(hasher);
+        crate::model::contract::canonical_core_parameter(*value)
+            .to_bits()
+            .hash(hasher);
+    }
+}
+
 fn fanout_prompt_hash(incoming: &Incoming) -> u64 {
     use std::hash::{Hash, Hasher};
     let prompt = &incoming.prompt;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     prompt.tokens.hash(&mut hasher);
-    prompt.conditioning.len().hash(&mut hasher);
-    for event in &prompt.conditioning {
-        event.position.hash(&mut hasher);
-        event.identity.hash(&mut hasher);
-    }
-    prompt.core_parameters.len().hash(&mut hasher);
-    for (name, value) in &prompt.core_parameters {
-        name.hash(&mut hasher);
-        let bits = if *value == 0.0 {
-            0.0f32.to_bits()
-        } else {
-            value.to_bits()
-        };
-        bits.hash(&mut hasher);
-    }
+    hash_prompt_inputs(prompt, &mut hasher);
     incoming.effective_cache_salt().hash(&mut hasher);
     hasher.finish()
 }
@@ -7425,7 +7428,7 @@ impl<'a> Worker<'a> {
                 .as_ref()
                 .and_then(|parked| parked.carried.prompt_tokens)
                 .unwrap_or(incoming.prompt.tokens.len());
-            let request_admission = match crate::model::Admission::from_continuation_with_mask(
+            let mut request_admission = match crate::model::Admission::from_continuation_with_mask(
                 self.config,
                 handle,
                 &incoming.prompt,
@@ -7499,6 +7502,28 @@ impl<'a> Worker<'a> {
                     }
                 }
             };
+            let sampling = &mut request_admission.sampling;
+            if let Some(seed) = parked.carried.seed {
+                sampling.seed = continuation_seed(seed, parked.carried.generated_tokens);
+            }
+            // A competing prompt's draft can determine whether this draw gets verified.
+            // Separate the device streams without changing the request's choice seed.
+            if self.scheduler.gpu_confidence() {
+                use std::hash::{Hash, Hasher};
+                let mut hash = twox_hash::XxHash3_64::with_seed(sampling.seed);
+                request_admission.prompt.hash(&mut hash);
+                hash_prompt_inputs(&incoming.prompt, &mut hash);
+                incoming.prompt.data.language_index.hash(&mut hash);
+                // Enqueue already digested the reference audio, so don't rescan its samples here.
+                incoming
+                    .prompt
+                    .data
+                    .audio_reference
+                    .as_ref()
+                    .map(|_| incoming.effective_cache_salt())
+                    .hash(&mut hash);
+                sampling.seed = hash.finish();
+            }
             self.admissions[slot] = Some(request_admission);
             if let Err(error) = self.scheduler.set_grammar_async(handle, use_async_grammar) {
                 self.admissions[slot] = None;
@@ -8943,9 +8968,7 @@ impl<'a> Worker<'a> {
         incoming.clear_pool_lookup();
         incoming.restore_wait = RestoreWait::default();
         self.begin_pool_lookups(std::slice::from_mut(&mut incoming));
-        let seed = active.carried.seed.unwrap_or(incoming.prompt.sampling.seed);
         let generated_tokens = active.carried.generated_tokens + generated;
-        incoming.prompt.sampling.seed = continuation_seed(seed, generated_tokens);
         // A KV-page preemption marks the parked request in the swapped subset.
         let parked = Parked {
             parked: Some(self.metrics.park_request(preempted)),
@@ -8959,7 +8982,7 @@ impl<'a> Worker<'a> {
                 prompt_tokens: Some(active.carried.prompt_tokens.unwrap_or(prompt_tokens)),
                 reused_prompt_tokens: Some(active.carried.reused_prompt_tokens.unwrap_or(reused)),
                 generated_tokens,
-                seed: Some(seed),
+                seed: Some(incoming.prompt.sampling.seed),
                 last_output_ns,
             },
         };

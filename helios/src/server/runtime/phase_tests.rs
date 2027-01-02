@@ -2485,10 +2485,17 @@ fn mixed_speculative_aliases_clip_partial_lanes_and_skip_terminal_noops() {
     }
 }
 
-#[test]
-fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
+fn packed_worker(fixture: &mut Fixture, receiver: mpsc::Receiver<WorkerMessage>) -> Worker<'_> {
+    packed_worker_declaring(fixture, receiver, |_| ())
+}
+
+/// `declare` changes the config that admission reads, after the graph inputs are laid out.
+fn packed_worker_declaring(
+    fixture: &mut Fixture,
+    receiver: mpsc::Receiver<WorkerMessage>,
+    declare: impl FnOnce(&mut ModelConfig),
+) -> Worker<'_> {
     use crate::model::contract::{GraphOperation, ValueSource};
-    let mut fixture = Fixture::new();
     fixture.config.speculative_widths = (1..=8).collect();
     let mut manifest = crate::model::testing::manifest(&fixture.config);
     let name = "Speculative-4-8";
@@ -2510,6 +2517,8 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
             input.source = ValueSource::SpeculativePrefixLimit;
         }
     }
+    let inputs = crate::model::Inputs::new(&fixture.config, &manifest).unwrap();
+    declare(&mut fixture.config);
     let mut scheduler = RequestScheduler::new(
         fixture.config.identity,
         fixture.config.limits,
@@ -2535,13 +2544,6 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
     scheduler
         .enable_speculation(&(1..=8).collect::<Vec<_>>())
         .unwrap();
-    let (sender, receiver) = mpsc::channel();
-    let mut generations = Vec::new();
-    for token in 0..3 {
-        let (incoming, generation) = fixture.incoming(vec![token; 13], 16);
-        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
-        generations.push(generation);
-    }
     let (_admin_tx, admin_rx) = mpsc::channel();
     let mut worker = Worker::new(
         &fixture.config,
@@ -2555,7 +2557,212 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
         Arc::new(Mutex::new(SleepRuntimeState::default())),
         4,
     );
-    worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
+    worker.inputs = Some(inputs);
+    worker
+}
+
+#[test]
+fn packed_sampling_seed_separates_prompts_and_repeats_across_slots() {
+    for packed in [false, true] {
+        let mut fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut generations = Vec::new();
+        for last in [1, 2, 1] {
+            let (incoming, generation) = fixture.incoming(vec![0, last], 4);
+            sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+            generations.push(generation);
+        }
+        let mut worker = if packed {
+            packed_worker(&mut fixture, receiver)
+        } else {
+            fixture.worker(receiver)
+        };
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        planned(&mut worker, GraphKind::Init, 1);
+        let uploads = worker.inputs.as_ref().unwrap().uploads();
+        let keys: Vec<_> = uploads
+            .iter()
+            .filter(|upload| upload.buffer == "admission_seed_bits")
+            .flat_map(|upload| upload.bytes.chunks_exact(8))
+            .map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[0], keys[2]);
+        if packed {
+            assert_ne!(keys[0], keys[1]);
+        } else {
+            assert_eq!(keys, [0; 3]);
+        }
+    }
+}
+
+#[test]
+fn packed_sampling_seed_for_text_is_independent_of_audio_outputs() {
+    let [text_only, with_audio] = [false, true].map(|audio| {
+        let mut fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut generations = Vec::new();
+        for last in [1, 2, 1] {
+            let (incoming, generation) = fixture.incoming(vec![0, last], 4);
+            sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+            generations.push(generation);
+        }
+        let mut worker = packed_worker(&mut fixture, receiver);
+        if audio {
+            worker.audio_outputs.push(crate::model::AudioOutputVariant {
+                graph_name: "diffusion_audio".into(),
+                graph_index: 0,
+                buffer: "audio_out".into(),
+                sample_rate: 48_000,
+                channels: 2,
+                max_samples_per_step: 64,
+                streaming: false,
+                diffusion: true,
+                patch_tokens: 1,
+                default_variant: true,
+            });
+        }
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        [0, 1, 2].map(|slot| worker.admissions[slot].as_ref().unwrap().sampling.seed)
+    });
+    assert_ne!(with_audio[0], with_audio[1]);
+    assert_eq!(with_audio[0], with_audio[2]);
+    assert_eq!(with_audio, text_only);
+}
+
+#[test]
+fn packed_sampling_seed_distinguishes_conditioning_identity_and_position() {
+    let mut fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut generations = Vec::new();
+    for (position, id) in [(0, 1), (0, 2), (1, 1), (0, 1)] {
+        let (mut incoming, generation) = fixture.incoming(vec![0, 0], 4);
+        incoming.prompt.conditioning.push(ConditioningEvent {
+            position,
+            identity: [id; 32],
+        });
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        generations.push(generation);
+    }
+    let mut worker = packed_worker(&mut fixture, receiver);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let keys = [0, 1, 2, 3].map(|slot| worker.admissions[slot].as_ref().unwrap().sampling.seed);
+    assert_ne!(keys[0], keys[1]);
+    assert_ne!(keys[0], keys[2]);
+    assert_eq!(keys[0], keys[3]);
+}
+
+#[test]
+fn packed_sampling_seed_distinguishes_core_parameters_and_speech_inputs() {
+    fn audio(sample: f32) -> crate::model::PreparedAudioInput {
+        crate::model::PreparedAudioInput {
+            sample_rate: 24_000,
+            channels: 1,
+            planar: vec![sample; 4],
+            samples_per_channel: 4,
+        }
+    }
+    fn keys(edit: impl Fn(&mut Prompt, usize)) -> [u64; 4] {
+        let mut fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut generations = Vec::new();
+        for slot in 0..4 {
+            let (mut incoming, generation) = fixture.incoming(vec![0, 0], 4);
+            incoming.prompt.core_parameters.insert("gain".into(), 0.0);
+            edit(&mut incoming.prompt, slot);
+            incoming.derived_cache_salt = incoming.prompt.derive_cache_salt();
+            sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+            generations.push(generation);
+        }
+        let mut worker = packed_worker_declaring(&mut fixture, receiver, |config| {
+            enable_core_parameter(config);
+            config.contract.audio_input = crate::model::contract::AudioInputCapabilities {
+                max_samples: 16,
+                sample_rate: 24_000,
+                channels: 1,
+                feature_slots: 4,
+                supports_ref_text: false,
+            };
+            config.contract.frontend.speech =
+                Some(crate::model::contract::SpeechFrontendContract {
+                    languages: vec!["English".into(), "French".into()],
+                    default_language: "English".into(),
+                    ..Default::default()
+                });
+        });
+        worker.scheduler.set_audio_input_slots(4);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        [0, 1, 2, 3].map(|slot| worker.admissions[slot].as_ref().unwrap().sampling.seed)
+    }
+    let parameters = keys(|prompt, slot| {
+        prompt
+            .core_parameters
+            .insert("gain".into(), [0.0, 0.5, 1.0, 0.0][slot]);
+    });
+    let languages = keys(|prompt, slot| {
+        prompt.data.language_index = [None, Some(0), Some(1), None][slot];
+    });
+    let voices = keys(|prompt, slot| {
+        prompt.data.audio_reference = [Some(0.0), Some(0.5), None, Some(0.0)][slot].map(audio);
+    });
+    // With reference audio, the caller's cache salt is part of the key.
+    let salted_voices = keys(|prompt, slot| {
+        prompt.data.audio_reference = Some(audio(0.5));
+        prompt.cache_salt = [None, Some("a"), Some("b"), None][slot].map(Into::into);
+    });
+    for keys in [parameters, languages, voices, salted_voices] {
+        assert_ne!(keys[0], keys[1]);
+        assert_ne!(keys[0], keys[2]);
+        assert_ne!(keys[1], keys[2]);
+        assert_eq!(keys[0], keys[3]);
+    }
+    // A text caller's cache salt only isolates the prefix cache.
+    let salts = keys(|prompt, slot| {
+        prompt.cache_salt = [None, Some("a"), Some("b"), None][slot].map(Into::into);
+    });
+    assert_eq!(salts, [salts[0]; 4]);
+}
+
+#[tokio::test]
+async fn packed_sampling_seed_preserves_choice_seeds_and_separates_continuations() {
+    let (_response, incoming) = http_generation_request(
+        "/v1/completions",
+        serde_json::json!({"prompt": [[1], [2]], "n": 2, "seed": u64::MAX, "max_tokens": 4}),
+    )
+    .await;
+    let mut fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = packed_worker(&mut fixture, receiver);
+    worker.enqueue(incoming);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let mut keys = HashSet::new();
+    for (slot, seed) in [u64::MAX, 0, 1, 2].into_iter().enumerate() {
+        let prompt = &worker.active[slot].as_ref().unwrap().incoming.prompt;
+        assert_eq!(serde_json::json!(prompt.sampling)["seed"], seed);
+        let key = worker.admissions[slot].as_ref().unwrap().sampling.seed;
+        assert!(keys.insert(key));
+        assert_ne!(key, seed);
+    }
+    worker.park_with_tokens(0, vec![1, 3], 1, 3, false).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let resumed = worker.admissions[0].as_ref().unwrap();
+    assert!(keys.insert(resumed.sampling.seed));
+    let active = worker.active[0].as_ref().unwrap();
+    assert_eq!(active.carried.seed, Some(u64::MAX));
+    assert_eq!(active.incoming.prompt.sampling.seed, u64::MAX);
+}
+
+#[test]
+fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
+    let mut fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut generations = Vec::new();
+    for token in 0..3 {
+        let (incoming, generation) = fixture.incoming(vec![token; 13], 16);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        generations.push(generation);
+    }
+    let mut worker = packed_worker(&mut fixture, receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let mut sequence = 0;
     let step = loop {
@@ -2597,14 +2804,14 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
     worker
         .complete(GraphKind::Speculative, frame)
         .unwrap();
-    let metrics = fixture.metrics.snapshot(true);
+    let metrics = worker.metrics.snapshot(true);
     assert_eq!(
         (metrics.verification_drafts, metrics.verification_rounds),
         (6, 3)
     );
     assert_eq!((metrics.accepted_drafts, metrics.draft_rounds), (0, 2));
     assert_eq!((metrics.draft_steps, metrics.verify_steps), (7, 1));
-    assert_draft_aliases(&fixture.metrics.render(), &[2, 1, 1, 1, 1], &[0; 5]);
+    assert_draft_aliases(&worker.metrics.render(), &[2, 1, 1, 1, 1], &[0; 5]);
     let start = std::time::Instant::now();
     let mut history = super::super::dashboard::History::new(start, Default::default());
     history.sample(start + std::time::Duration::from_secs(1), metrics);
