@@ -13,7 +13,7 @@ CRATES = (
     (Path("flare-winui/bridge"), "flare-winui-bridge"),
     (Path("flare-winui/launcher"), "flare-launcher"),
 )
-STABLE_VERSION = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")
+STABLE_VERSION = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-origin)?")
 PACKAGE_SECTION = re.compile(r"(?ms)^\[package\]\n(.*?)(?=^\[|\Z)")
 MANIFEST_VERSION = re.compile(r'(?m)^version = "[^"]+"')
 
@@ -104,7 +104,7 @@ def main() -> int:
     parser.add_argument("--check", action="store_true", help="check without changing files")
     args = parser.parse_args()
     if not STABLE_VERSION.fullmatch(args.version):
-        parser.error("version must be a stable MAJOR.MINOR.PATCH version")
+        parser.error("version must be MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-origin")
 
     root = Path(__file__).resolve().parent.parent
     try:
