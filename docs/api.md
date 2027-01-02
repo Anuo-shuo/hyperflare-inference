@@ -1098,17 +1098,32 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   template and declaring `ModelContract.audio_input`, a non-empty
   `FrontendContract.transcription.prompt_template`, an `AUDIO_ENCODE` graph,
   and a `Prefill` `AudioFeatureSlot` binding, user messages on
-  `/v1/chat/completions` and `/v1/responses` also accept up to one base64 WAV
-  clip (`{"type": "input_audio", "input_audio": {"data": "<base64>", "format": "wav"}}`
-  or `audio_url` with `data:audio/wav;base64,...`, `audio/x-wav`, or
-  `audio/wave`, up to 64 MiB decoded WAV subject to `server.max_body_bytes`,
-  resampled to `audio_input` geometry within
-  `16..=audio_input.max_samples`), expanding the chat template's audio
-  placeholder into the core's audio soft-token span and encoding the waveform
-  through `AUDIO_ENCODE` alongside images (isolated in prefix-cache hashing by
-  resampled PCM SHA-256 and excluded from disaggregated prefill handoff;
-  non-WAV formats, non-user/tool-result audio parts, multiple clips, and
-  unsupported cores fail closed with HTTP 400). On
+  `/v1/chat/completions`, `/v1/responses` (HTTP and `GET /v1/responses`
+  WebSocket), `/v1/messages`, `/v1/messages/count_tokens`, `/tokenize` (which
+  decodes `messages` through the Chat schema and accepts `input_audio` and
+  `audio_url` parts), and gRPC `ContinuationService` (`MessagePart.audio_url`)
+  also accept up to one base64 WAV clip per conversation (nested
+  `{"type": "input_audio", "input_audio": {"data": "<base64>", "format": "wav"}}`,
+  flat `{"type": "input_audio", "data": "<base64>", "format": "wav"}`,
+  `audio_url` with `data:audio/wav;base64,...`, `audio/x-wav`, `audio/wave`, or
+  `audio/vnd.wave`, or on `/v1/messages` and `/v1/messages/count_tokens` native
+  Anthropic `{"type": "audio", "source": {"type": "base64", "media_type": "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave", "data": "<base64>"}}`,
+  up to 64 MiB decoded WAV subject to `server.max_body_bytes`, resampled to
+  `audio_input` geometry within `16..=audio_input.max_samples`), expanding the
+  chat template's audio placeholder into the core's audio soft-token span and
+  encoding the waveform through `AUDIO_ENCODE` alongside images (isolated in
+  prefix-cache hashing by resampled PCM SHA-256 under `flare-speech-v1:` and
+  excluded from disaggregated prefill handoff; non-WAV formats, non-base64
+  sources, non-user/tool-result audio parts, multiple clips across a
+  conversation, and unsupported cores fail closed with HTTP 400 or gRPC
+  `FAILED_PRECONDITION` / `INVALID_ARGUMENT`). Multi-turn `RenderedPrefix`
+  chaining (`previous_response_id` over HTTP and WebSocket, `ChatPrefixCache`,
+  and `ContinuationService`) stores post-splice token offsets, the decoded
+  audio payload, and the derived `flare-speech-v1:` cache salt so follow-up
+  turns skip WAV decoding and re-splicing on unchanged prefixes; full-span KV
+  prefix hits covering the audio soft-token span skip `AudioFeatureSlot`
+  allocation and `AUDIO_ENCODE`, while prefix-cache misses re-encode the
+  retained waveform cleanly. On
   vision cores declaring `image_tokens.video_feature_token` and video
   preprocessing settings whose host passes hardware NVDEC H.264 probing at
   startup, `video_url` content parts also accept base64 MP4
@@ -1130,8 +1145,8 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   hits recompute; host cache skips decode/preprocess without persistent GPU
   embeddings. On Messages: `context_management` accepts `clear_thinking_20251015`
   with `keep: "all"` only; `cache_control` on the first four user-message
-  `text`/`image`/`tool_result` blocks marks advisory checkpoint candidates
-  without overriding anchor priority
+  `text`/`image`/`audio`/`input_audio`/`audio_url`/`tool_result` blocks marks
+  advisory checkpoint candidates without overriding anchor priority
   ([exact endpoint capture](gpu-prefix-cache.md#exact-endpoint-capture));
   thinking blocks carry a `flare-thinking-v1:` local round-trip check (readable
   thinking from other providers replays normally); deferred tool loading honors
@@ -1672,13 +1687,14 @@ Ollama `capabilities`, and `"audio-speech"` in mDNS `protocols`.
 
 ## Audio transcription and translation
 
-Enabled on single-clip text-outputting cores declaring
-`FrontendContract.transcription` alongside `ModelContract.audio_input` and an
-`AUDIO_ENCODE` graph (mutually exclusive with `AUDIO_PCM_F32` /
-`FrontendContract.speech` on the shared `audio_input`; chat-capable cores with a
-non-empty `prompt_template` and a `Prefill` `AudioFeatureSlot` binding also
-accept single-clip WAV `input_audio` / `audio_url` parts on user turns in
-`/v1/chat/completions` and `/v1/responses`). Cores with non-empty `prompt_template` advertise
+Enabled on single-clip text-outputting cores declaring `FrontendContract.transcription`
+alongside `ModelContract.audio_input` and an `AUDIO_ENCODE` graph (mutually
+exclusive with `AUDIO_PCM_F32` / `FrontendContract.speech` on the shared
+`audio_input`; chat-capable cores with a non-empty `prompt_template` and a
+`Prefill` `AudioFeatureSlot` binding also accept single-clip WAV `input_audio`
+and `audio_url` parts on user turns across `/v1/chat/completions`,
+`/v1/responses`, `/tokenize`, and gRPC `ContinuationService`, plus native
+Anthropic `audio` blocks on `/v1/messages` and `/v1/messages/count_tokens`). Cores with non-empty `prompt_template` advertise
 `"/v1/audio/transcriptions"` in `model_info.supported_endpoints`,
 `"audio_transcription"` in Ollama `capabilities`, and `"audio-transcriptions"`
 in mDNS `protocols`; cores with non-empty `translation_prompt_template`
@@ -1784,7 +1800,11 @@ Helios multiplexes `flare.continuations.v1.ContinuationService`
 the serving listener port alongside HTTP/1.1 routes, using the same API key
 authentication middleware (`Authorization: Bearer KEY` and/or `x-api-key: KEY`,
 returning gRPC `UNAUTHENTICATED` on invalid or missing credentials) and
-advertising `"continuations-grpc"` in mDNS discovery.
+advertising `"continuations-grpc"` in mDNS discovery. User `ConversationMessage`
+turns support `MessagePart.image_url` on vision cores and `MessagePart.audio_url`
+(`data:audio/wav;base64,...`, field tag `6`) on chat-audio cores under the same
+single-clip soft-token expansion and `flare-speech-v1:` prefix-cache isolation
+invariants as HTTP routes.
 See [transactional-continuations.md](transactional-continuations.md) for the
 service contract, zero-decode `Append` anchoring, and `flare-code` client
 behavior.

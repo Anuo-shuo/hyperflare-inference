@@ -243,6 +243,12 @@ fn convert_message(msg: ConversationMessage) -> std::result::Result<inference::M
                 }
                 parts.push(inference::Part::Image(url));
             }
+            message_part::Part::AudioUrl(url) => {
+                if url.is_empty() {
+                    return Err(Status::invalid_argument("audio_url must be nonempty"));
+                }
+                parts.push(inference::Part::Audio(url));
+            }
         }
     }
     Ok(inference::Message {
@@ -509,6 +515,7 @@ fn build_continuation_prefix_history(
     model: &runtime::ModelRuntime,
     core_parameters: &crate::model::CoreParameters,
     cache_salt: Option<&str>,
+    prederived_cache_salt: Option<&str>,
     prompt_tokens: &[u32],
     generated_tokens: &[u32],
     conditioning: &[crate::cache::ConditioningEvent],
@@ -523,7 +530,10 @@ fn build_continuation_prefix_history(
         .core_parameters
         .iter()
         .map(|parameter| (parameter.name.as_str(), resolved[parameter.name.as_str()]));
-    let effective_salt = runtime::escape_raw_cache_salt(cache_salt);
+    let effective_salt = match prederived_cache_salt.filter(|s| !s.is_empty()) {
+        Some(derived) => Some(std::borrow::Cow::Borrowed(derived)),
+        None => runtime::escape_raw_cache_salt(cache_salt),
+    };
     let mut history = crate::cache::PrefixHistory::with_core_parameters_and_salt(
         model.config().identity,
         parameter_values,
@@ -543,6 +553,14 @@ fn record_tokens(
         .prompt_tokens
         .iter()
         .chain(record.generated_tokens.iter())
+}
+
+fn record_prederived_salt(record: &super::continuations::ContinuationRecord) -> Option<&str> {
+    record
+        .prefix
+        .as_deref()
+        .and_then(RenderedPrefix::prior_chat_audio)
+        .map(|audio| audio.derived_cache_salt.as_str())
 }
 
 fn closed_prefix_boundary(prefix: Option<&RenderedPrefix>, prompt_len: usize) -> usize {
@@ -754,18 +772,25 @@ async fn run_prefill_anchor(
         closed_prefix_boundary(next_prefix.as_deref(), rendered_tokens.len());
     if let Some(cleanup) = abort_cleanup.as_mut() {
         if let Some(parent_rec) = parent {
-            let shared = common_conditioned_prefix_len(
-                rendered_tokens.as_slice(),
-                &conditioning,
-                record_tokens(parent_rec),
-                &parent_rec.conditioning,
-            );
-            cleanup.retain_up_to_tokens = cleanup.retain_up_to_tokens.min(shared);
+            if prepared.prompt.prederived_cache_salt.as_deref()
+                != record_prederived_salt(parent_rec)
+            {
+                cleanup.retain_up_to_tokens = 0;
+            } else {
+                let shared = common_conditioned_prefix_len(
+                    rendered_tokens.as_slice(),
+                    &conditioning,
+                    record_tokens(parent_rec),
+                    &parent_rec.conditioning,
+                );
+                cleanup.retain_up_to_tokens = cleanup.retain_up_to_tokens.min(shared);
+            }
         }
         if let Ok(history) = build_continuation_prefix_history(
             &model,
             &core_parameters,
             cache_salt.as_deref(),
+            prepared.prompt.prederived_cache_salt.as_deref(),
             &rendered_tokens,
             &[],
             &conditioning,
@@ -831,6 +856,7 @@ async fn evict_superseded_flush(
     model: &Arc<runtime::ModelRuntime>,
     core_parameters: &crate::model::CoreParameters,
     cache_salt: Option<&str>,
+    prederived_cache_salt: Option<&str>,
     prev_tokens: &[u32],
     prev_conditioning: &[crate::cache::ConditioningEvent],
     next_tokens: &[u32],
@@ -840,6 +866,7 @@ async fn evict_superseded_flush(
         model,
         core_parameters,
         cache_salt,
+        prederived_cache_salt,
         prev_tokens,
         &[],
         prev_conditioning,
@@ -998,6 +1025,12 @@ impl ContinuationService for ContinuationsGrpc {
                 validation_req
                     .validate()
                     .map_err(|e| map_error_to_status(&e))?;
+                request::validate_media_parts(
+                    &messages,
+                    self.state.images.as_deref(),
+                    request::supports_chat_audio(model.config(), &self.state.frontend),
+                )
+                .map_err(|e| map_error_to_status(&e))?;
                 (0, None, Arc::new(Vec::new()), Arc::new(Vec::new()), 0)
             };
 
@@ -1067,26 +1100,35 @@ impl ContinuationService for ContinuationsGrpc {
         if req.evict_prefix_cache
             && let Ok((model, _)) = self.state.text_runtime()
         {
+            let removed_prederived_salt = record_prederived_salt(&removed);
             let retain_up_to_tokens = if !req.evict_stop_continuation_id.is_empty() {
                 self.state
                     .continuations
                     .get(&req.evict_stop_continuation_id)
                     .map(|stop| {
+                        if removed_prederived_salt != record_prederived_salt(&stop) {
+                            0
+                        } else {
+                            common_conditioned_prefix_len(
+                                record_tokens(&removed),
+                                &removed.conditioning,
+                                record_tokens(&stop),
+                                &stop.conditioning,
+                            )
+                        }
+                    })
+            } else if let Some(parent_id) = removed.parent_continuation_id.as_deref() {
+                self.state.continuations.get(parent_id).map(|stop| {
+                    if removed_prederived_salt != record_prederived_salt(&stop) {
+                        0
+                    } else {
                         common_conditioned_prefix_len(
                             record_tokens(&removed),
                             &removed.conditioning,
                             record_tokens(&stop),
                             &stop.conditioning,
                         )
-                    })
-            } else if let Some(parent_id) = removed.parent_continuation_id.as_deref() {
-                self.state.continuations.get(parent_id).map(|stop| {
-                    common_conditioned_prefix_len(
-                        record_tokens(&removed),
-                        &removed.conditioning,
-                        record_tokens(&stop),
-                        &stop.conditioning,
-                    )
+                    }
                 })
             } else {
                 Some(0)
@@ -1096,6 +1138,7 @@ impl ContinuationService for ContinuationsGrpc {
                     model,
                     &removed.core_parameters,
                     removed.cache_salt.as_deref(),
+                    removed_prederived_salt,
                     &removed.prompt_tokens,
                     &removed.generated_tokens,
                     &removed.conditioning,
@@ -1276,10 +1319,15 @@ impl ContinuationService for ContinuationsGrpc {
                         )
                         .await?;
                         if header.ephemeral_prefix_cache && prefilled_once {
+                            let prev_audio_salt = last_prefix
+                                .as_deref()
+                                .and_then(RenderedPrefix::prior_chat_audio)
+                                .map(|a| a.derived_cache_salt.as_str());
                             evict_superseded_flush(
                                 model,
                                 &core_parameters,
                                 cache_salt.as_deref(),
+                                prev_audio_salt,
                                 &last_prompt_tokens,
                                 &last_conditioning,
                                 &outcome.prompt_tokens,
@@ -1324,10 +1372,15 @@ impl ContinuationService for ContinuationsGrpc {
             )
             .await?;
             if header.ephemeral_prefix_cache && prefilled_once {
+                let prev_audio_salt = last_prefix
+                    .as_deref()
+                    .and_then(RenderedPrefix::prior_chat_audio)
+                    .map(|a| a.derived_cache_salt.as_str());
                 evict_superseded_flush(
                     model,
                     &core_parameters,
                     cache_salt.as_deref(),
+                    prev_audio_salt,
                     &last_prompt_tokens,
                     &last_conditioning,
                     &outcome.prompt_tokens,
@@ -2292,11 +2345,19 @@ async fn run_session_turn(
     );
 
     let mut abort_cleanup = if start.ephemeral_prefix_cache {
-        let mut cleanup = BranchAbortCleanup::new(Arc::clone(&model), parent_prefix_tokens as u64);
+        let retain_tokens = if prepared.prompt.prederived_cache_salt.as_deref()
+            != parent.as_deref().and_then(record_prederived_salt)
+        {
+            0u64
+        } else {
+            parent_prefix_tokens as u64
+        };
+        let mut cleanup = BranchAbortCleanup::new(Arc::clone(&model), retain_tokens);
         if let Ok(history) = build_continuation_prefix_history(
             &model,
             &core_parameters,
             cache_salt.as_deref(),
+            prepared.prompt.prederived_cache_salt.as_deref(),
             &turn_prompt_tokens,
             &[],
             &turn_conditioning,
@@ -3189,5 +3250,42 @@ mod tests {
             ToolParserKind::XmlFunctionElements
         ));
         assert!(!supports_strict_tools_dialect(ToolParserKind::TaggedJson));
+    }
+
+    #[test]
+    fn convert_message_maps_audio_url_and_rejects_empty() {
+        let msg = ConversationMessage {
+            role: proto::Role::User as i32,
+            parts: vec![
+                proto::MessagePart {
+                    part: Some(message_part::Part::Text("Transcribe and analyze".into())),
+                },
+                proto::MessagePart {
+                    part: Some(message_part::Part::AudioUrl(
+                        "data:audio/wav;base64,UklGRg==".into(),
+                    )),
+                },
+            ],
+            phase: String::new(),
+        };
+        let converted = convert_message(msg).expect("valid user audio_url message");
+        assert_eq!(converted.role, inference::Role::User);
+        assert_eq!(converted.parts.len(), 2);
+        assert!(matches!(
+            &converted.parts[1],
+            inference::Part::Audio(url) if url == "data:audio/wav;base64,UklGRg=="
+        ));
+
+        let empty_audio = ConversationMessage {
+            role: proto::Role::User as i32,
+            parts: vec![proto::MessagePart {
+                part: Some(message_part::Part::AudioUrl(String::new())),
+            }],
+            phase: String::new(),
+        };
+        assert_eq!(
+            convert_message(empty_audio).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
     }
 }

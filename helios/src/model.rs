@@ -335,6 +335,8 @@ pub struct PromptData {
     pub image_ranges: Vec<std::ops::Range<usize>>,
     pub language_index: Option<i32>,
     pub audio_reference: Option<PreparedAudioInput>,
+    #[cfg(feature = "server")]
+    pub audio_token_span: Option<std::ops::Range<usize>>,
 }
 
 fn sorted_ranges_contain(ranges: &[std::ops::Range<usize>], position: usize) -> bool {
