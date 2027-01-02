@@ -1626,9 +1626,11 @@ impl GraphExecutor {
             .max()
             .unwrap_or(0)
             .saturating_mul(manifest.request_capacity());
-        let model = Stream::open(manifest.context, manifest.device)?;
-        let copy = Stream::open(manifest.context, manifest.device)?;
-        // Load and probe NVENC after `Stream::open` has bound and verified `manifest.context`.
+        let model =
+            Stream::open_with_priority(manifest.context, manifest.device, manifest.stream_priority)?;
+        let copy =
+            Stream::open_with_priority(manifest.context, manifest.device, manifest.stream_priority)?;
+        // Load and probe NVENC after `Stream::open_with_priority` has bound and verified `manifest.context`.
         let nvenc = if rank_zero && !video_dimensions.is_empty() {
             let lib = tinymp4::NvencLibrary::load().map_err(|error| {
                 Error::execution(
@@ -1637,7 +1639,7 @@ impl GraphExecutor {
                 )
             })?;
             for (width, height) in video_dimensions {
-                // SAFETY: `Stream::open` has bound and validated `manifest.context` for this rank.
+                // SAFETY: `Stream::open_with_priority` has bound and validated `manifest.context` for this rank.
                 unsafe {
                     lib.probe_h264_nv12(
                         manifest.context as *mut std::ffi::c_void,
@@ -5431,7 +5433,7 @@ mod confidence_tests {
                     rank_zero_only: true,
                 }],
             }],
-            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), stream_priority: Default::default(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
             engram: None,
@@ -5760,6 +5762,7 @@ mod confidence_tests {
             peer_copy_graphs: vec![],
             video_outputs: Vec::new(),
             audio_output_graphs: Vec::new(),
+            stream_priority: Default::default(),
             tuning_graphs: vec![TuningGraphDescriptor {
                 name: "startup_tune".into(),
                 handle: tuning_executable as usize,
@@ -6335,6 +6338,7 @@ mod confidence_tests {
                 fps: FPS,
             }],
             audio_output_graphs: Vec::new(),
+            stream_priority: Default::default(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
             engram: None,
