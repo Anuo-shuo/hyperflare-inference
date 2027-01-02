@@ -17,9 +17,11 @@ import pytest
 import torch
 
 from b12x.comm.roce.intrinsics import (
+    CTRL16_ACTIVE_RAILS,
     GPU_WAKE_SLEEP_NS,
     HOST_POLL_SLEEP_NS,
     PACK_BYTES,
+    ROCE_MAX_RAILS,
     spin_until_eq_acquire_gpu_u64,
     spin_until_eq_acquire_sys_u64,
     st_release_gpu_u64,
@@ -45,7 +47,7 @@ def _host_to_device_ptr(host_ptr: int) -> int:
 
 
 class _SimulatedRoceRegion:
-    """Pinned host ABI-15 RoCE region + device counters for single-GPU kernel tests."""
+    """Pinned host ABI-16 RoCE region + device counters for single-GPU kernel tests."""
 
     def __init__(
         self,
@@ -86,6 +88,7 @@ class _SimulatedRoceRegion:
         ctrl_off = self.layout.ctrl_off
         self.ctrl_u64 = self.region[ctrl_off : ctrl_off + 16].view(torch.uint64).numpy()
         self.ctrl_u32 = self.region[ctrl_off : ctrl_off + 64].view(torch.uint32).numpy()
+        self.ctrl_u32[CTRL16_ACTIVE_RAILS // 4] = self.hca_count
 
     def counter_addresses(self, grid_blocks: int) -> tuple[int, int]:
         cls = int(grid_blocks).bit_length() - 1
@@ -108,7 +111,7 @@ class _SimulatedRoceRegion:
     def write_peer_flag(self, peer: int, slot: int, hca: int, seq: int) -> None:
         off = (
             self.layout.flag_off
-            + ((peer * self.layout.slots + slot) * self.hca_count + hca)
+            + ((peer * self.layout.slots + slot) * ROCE_MAX_RAILS + hca)
             * self.layout.flag_stride
         )
         self.region[off : off + 8].view(torch.uint64).numpy()[0] = seq
@@ -157,12 +160,11 @@ def test_oneshot_grid1_and_multiblock_bit_exact_with_live_host_responder(
         DEFAULT_THREADS,
         region.layout.slots,
         region.layout.flag_stride,
-        hca_count,
         0,
     )
 
     # Sequence mixes grid=1 (16 B, 10 KiB, 16 KiB) and grid>1 (40 KiB, 80 KiB, 200 KiB),
-    # alternating ABI-15 double-buffer slots across consecutive epochs.
+    # alternating ABI-16 double-buffer slots across consecutive epochs.
     cases = [
         (16, 1),
         (10 * 1024, 1),
@@ -315,7 +317,6 @@ def test_oneshot_cross_rank_bit_identical_and_aliasing_safety(
             DEFAULT_THREADS,
             region.layout.slots,
             region.layout.flag_stride,
-            hca_count,
             0,
         )
         stage_counter, tail_counter = region.counter_addresses(grid_blocks)
@@ -413,7 +414,6 @@ def test_oneshot_timeout_and_poison_propagation(nbytes: int, expected_grid: int)
         DEFAULT_THREADS,
         region.layout.slots,
         region.layout.flag_stride,
-        hca_count,
         0,
     )
     stage_counter, tail_counter = region.counter_addresses(grid_blocks)
@@ -493,7 +493,7 @@ def test_oneshot_timeout_and_poison_propagation(nbytes: int, expected_grid: int)
 def test_oneshot_multiblock_rejects_zero_ready_address():
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
-    launcher = get_launcher(torch.bfloat16, 4, 0, DEFAULT_THREADS, 2, 128, 2, 0)
+    launcher = get_launcher(torch.bfloat16, 4, 0, DEFAULT_THREADS, 2, 128, 0)
     with pytest.raises(ValueError, match="ready_address"):
         launcher(
             16,
@@ -530,7 +530,7 @@ def test_oneshot_compile_planning_and_worker_preparation_roundtrip():
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
     # Use a distinct specialization (world_size=2, rank=1) to isolate planning state.
-    key = (torch.bfloat16, 2, 1, DEFAULT_THREADS, 2, 128, 1, 0)
+    key = (torch.bfloat16, 2, 1, DEFAULT_THREADS, 2, 128, 0)
     evict_unretained(frozenset())
     assert not is_launcher_prepared(*key)
 
@@ -542,7 +542,6 @@ def test_oneshot_compile_planning_and_worker_preparation_roundtrip():
         DEFAULT_THREADS,
         2,
         128,
-        1,
         CompileJob.DEVICE_ORDINAL,
     )
     plan = describe_compilation(job)

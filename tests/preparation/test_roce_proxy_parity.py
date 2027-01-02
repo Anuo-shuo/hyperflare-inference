@@ -641,6 +641,7 @@ def test_closed_ring_roce_thresholds_and_fused_addend_2d_gather_dispatch(monkeyp
 def test_closed_ring_kernels_2d_gather_and_fused_addend_cuda(dtype_name, rank):
     import torch
     from b12x.comm.roce import _ring_scatter_gather_cute as rsg
+    from b12x.comm.roce.intrinsics import CTRL16_ACTIVE_RAILS, ROCE_MAX_RAILS
     from ignition.components.roce._proxy import Layout
 
     if not torch.cuda.is_available():
@@ -658,6 +659,7 @@ def test_closed_ring_kernels_2d_gather_and_fused_addend_cuda(dtype_name, rank):
         counters[:8].view(torch.uint64)[0] = epoch
         ctrl = region[layout.ctrl_off : layout.ctrl_off + 8192]
         seq = epoch + 1
+        ctrl[CTRL16_ACTIVE_RAILS : CTRL16_ACTIVE_RAILS + 4].view(torch.uint32)[0] = ROCE_MAX_RAILS
         ctrl[128:136].view(torch.uint64)[0] = seq
 
         elem_bytes = torch.empty((), dtype=dtype).element_size()
@@ -743,7 +745,7 @@ def test_closed_ring_kernels_2d_gather_and_fused_addend_cuda(dtype_name, rank):
             ref = summed
 
         out = torch.full_like(ref, -99)
-        fn = rsg.get_launcher(mode, dtype, world, rank, 128, 128, 2, max_chunks, 0)
+        fn = rsg.get_launcher(mode, dtype, world, rank, 128, 128, max_chunks, 0)
         base = region.data_ptr()
         cbase = counters.data_ptr()
         fn(
@@ -842,6 +844,7 @@ def test_closed_ring_kernels_2d_gather_and_fused_addend_cuda(dtype_name, rank):
 def test_closed_ring_ring2_bf16_tolerance_256k_to_640k_cuda(rows, hidden):
     import torch
     from b12x.comm.roce import _ring2_cute as ring2
+    from b12x.comm.roce.intrinsics import CTRL16_ACTIVE_RAILS, ROCE_MAX_RAILS
     from ignition.components.roce._proxy import Layout
 
     if not torch.cuda.is_available():
@@ -870,6 +873,9 @@ def test_closed_ring_ring2_bf16_tolerance_256k_to_640k_cuda(rows, hidden):
     for rank in range(world):
         layout = Layout(world, nbytes, 0, 0)
         region = torch.zeros(layout.total_bytes, dtype=torch.uint8, device=gpu)
+        region[
+            layout.ctrl_off + CTRL16_ACTIVE_RAILS : layout.ctrl_off + CTRL16_ACTIVE_RAILS + 4
+        ].view(torch.uint32)[0] = ROCE_MAX_RAILS
         # Layout for counters/epochs: [0:8]=epoch, [8:16]=poison, [16:24]=step1_ready, [24:32]=step2_ready,
         # [32:36]=stage1_cnt, [36:40]=stage2_cnt, [40:44]=tail_cnt.
         counters = torch.zeros(64, dtype=torch.uint8, device=gpu)
@@ -892,7 +898,7 @@ def test_closed_ring_ring2_bf16_tolerance_256k_to_640k_cuda(rows, hidden):
                 region[f2 : f2 + 8].view(torch.uint64)[0] = seq2
 
         out = torch.empty_like(inputs[rank])
-        fn = ring2.get_launcher(torch.bfloat16, world, rank, 512, 2, layout.flag_stride, 2, 0)
+        fn = ring2.get_launcher(torch.bfloat16, world, rank, 512, 2, layout.flag_stride, 0)
         base = region.data_ptr()
         cbase = counters.data_ptr()
         fn(

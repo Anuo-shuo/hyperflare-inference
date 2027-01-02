@@ -964,6 +964,34 @@ type SpawnRequest = (
     mpsc::SyncSender<std::io::Result<std::process::Child>>,
 );
 
+const SPAWN_BUSY_RETRY_LIMIT: Duration = Duration::from_secs(1);
+const SPAWN_BUSY_INITIAL_BACKOFF: Duration = Duration::from_millis(2);
+const SPAWN_BUSY_MAX_BACKOFF: Duration = Duration::from_millis(50);
+
+fn spawn_retrying_busy(
+    command: &mut Command,
+    retry_limit: Duration,
+) -> std::io::Result<std::process::Child> {
+    let deadline = Instant::now() + retry_limit;
+    let mut backoff = SPAWN_BUSY_INITIAL_BACKOFF;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            // On Linux, executing a freshly written file can transiently fail with ETXTBSY when
+            // another thread forks before the writer's O_CLOEXEC descriptor closes.
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(err);
+                }
+                thread::sleep(backoff.min(remaining));
+                backoff = (backoff * 2).min(SPAWN_BUSY_MAX_BACKOFF);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Persistent thread that forks rank processes on behalf of per-connection RPC handlers.
 ///
 /// Linux `PR_SET_PDEATHSIG` fires when the spawning thread exits, not only when the parent
@@ -990,7 +1018,10 @@ impl RankSpawner {
                     .name("orbit-rank-spawner".into())
                     .spawn(move || {
                         while let Ok((mut command, reply)) = rx.recv() {
-                            let _ = reply.send(command.spawn());
+                            let _ = reply.send(spawn_retrying_busy(
+                                &mut command,
+                                SPAWN_BUSY_RETRY_LIMIT,
+                            ));
                         }
                     })?;
                 *guard = Some((tx, handle));
@@ -6074,8 +6105,7 @@ fn query_checkout_source_identity(agent: &Agent) -> Result<(String, Option<PathB
             Ok(())
         });
     }
-    let mut child = cmd
-        .spawn()
+    let mut child = spawn_retrying_busy(&mut cmd, SPAWN_BUSY_RETRY_LIMIT)
         .map_err(|e| format!("cannot query source identity via {}: {e}", python.display()))?;
     const MAX_QUERY_BYTES: usize = 4096;
     let (out_tx, out_rx) = mpsc::sync_channel::<Vec<u8>>(1);
@@ -6373,8 +6403,7 @@ fn prepare_start(agent: &Agent, session: &mut Session, request: &Value) -> Resul
             Ok(())
         });
     }
-    let mut child = command
-        .spawn()
+    let mut child = spawn_retrying_busy(&mut command, SPAWN_BUSY_RETRY_LIMIT)
         .map_err(|e| format!("cannot start {}: {e}", ignition.display()))?;
 
     let (tx, rx) = mpsc::sync_channel::<String>(256);
@@ -14771,6 +14800,63 @@ exit 0
         assert!(
             big_err.contains("devices map exceeds limit"),
             "unexpected error for oversized devices: {big_err}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rank_spawner_retries_transient_text_file_busy_and_bounds_persistent_busy() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("rank-bin");
+        fs::write(&script, "#!/bin/sh\nprintf 'rank-started\\n'\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Hold an open writable descriptor briefly to force Linux execve ETXTBSY, then release it.
+        let writer = fs::OpenOptions::new().append(true).open(&script).unwrap();
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            drop(writer);
+        });
+        let spawner = RankSpawner::new();
+        let mut command = Command::new(&script);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let parent_pid = unsafe { libc::getpid() };
+        unsafe {
+            command.pre_exec(move || {
+                let _ = libc::setpgid(0, 0);
+                let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                if libc::getppid() != parent_pid {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+        let child = spawner.spawn(command).unwrap();
+        releaser.join().unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{:?}", output.status);
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "rank-started\n");
+
+        // A descriptor held open past the retry limit fails with ExecutableFileBusy.
+        let _held_writer = fs::OpenOptions::new().append(true).open(&script).unwrap();
+        let retry_limit = Duration::from_millis(80);
+        let mut busy_cmd = Command::new(&script);
+        busy_cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let start = Instant::now();
+        let err = spawn_retrying_busy(&mut busy_cmd, retry_limit).unwrap_err();
+        let elapsed = start.elapsed();
+        assert_eq!(err.kind(), std::io::ErrorKind::ExecutableFileBusy, "{err}");
+        assert!(
+            (retry_limit..Duration::from_secs(5)).contains(&elapsed),
+            "{elapsed:?}"
         );
     }
 }
