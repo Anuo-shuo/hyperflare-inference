@@ -2166,6 +2166,7 @@ async fn handle_ar_speech(
         handoff_put: None,
         prefix_handoff: None,
         prederived_cache_salt: None,
+        cohort: crate::execution::AdapterCohort::base(),
     };
 
     let mut tracker = SpeechMetricsTracker::new(runtime.metrics_handle());
@@ -2967,6 +2968,7 @@ fn build_transcription_prompt_for_config(
         handoff_put: None,
         prefix_handoff: None,
         prederived_cache_salt: None,
+        cohort: crate::execution::AdapterCohort::base(),
     })
 }
 
@@ -3680,6 +3682,7 @@ mod tests {
             handoff_put: None,
             prefix_handoff: None,
             prederived_cache_salt: None,
+        cohort: crate::execution::AdapterCohort::base(),
         };
 
         // Ordinary non-speech salt borrows without allocation.

@@ -65,6 +65,21 @@ pub struct Peers {
     remaining: usize,
     rendezvous_token: Option<[u8; 32]>,
 }
+fn peer_serving_options(args: &Run, cli_adapter_dirs: &[PathBuf]) -> Vec<String> {
+    let mut serving = args.serving.rank_options(Shape::Mesh);
+    for dir in cli_adapter_dirs {
+        serving.push("--adapter-dir".into());
+        serving.push(dir.display().to_string());
+    }
+    if args.hub.offline {
+        serving.push("--offline".into());
+    }
+    if args.stage_only {
+        serving.push("--stage-only".into());
+    }
+    serving
+}
+
 impl Peers {
     /// Return the ephemeral rendezvous authentication token shared with peer agents, if every
     /// peer advertised `rendezvous_auth`.
@@ -74,6 +89,7 @@ impl Peers {
 
     pub fn start(
         args: &mut Run,
+        cli_adapter_dirs: &[PathBuf],
         core: &AuthorizedCore,
         publisher: &Publisher,
         path: &Path,
@@ -148,13 +164,7 @@ impl Peers {
         args.rank = Some(0);
         let issued = orbit::now();
         let group = format!("manual-{}-{}", issued, orbit::hex(&orbit::random(4)?));
-        let mut serving = args.serving.rank_options(Shape::Mesh);
-        if args.hub.offline {
-            serving.push("--offline".into());
-        }
-        if args.stage_only {
-            serving.push("--stage-only".into());
-        }
+        let serving = peer_serving_options(args, cli_adapter_dirs);
         let rendezvous_token: Option<[u8; 32]> = if all_rendezvous_auth {
             let bytes = orbit::random(32)?;
             Some(bytes.try_into().expect("32 random bytes"))
@@ -649,7 +659,14 @@ mod tests {
                 crate::cli::Command::Run(run) => *run,
                 other => panic!("expected Run, got {other:?}"),
             };
-            Peers::start(&mut args, &authorized, &publisher, &core_dir)
+            let cli_adapter_dirs = args.adapter_dirs.clone();
+            Peers::start(
+                &mut args,
+                &cli_adapter_dirs,
+                &authorized,
+                &publisher,
+                &core_dir,
+            )
         };
         exercise(&start);
 
@@ -832,5 +849,89 @@ mod tests {
         drop_thread.join().unwrap();
         stalled_thread.join().unwrap();
         healthy_thread.join().unwrap();
+    }
+
+    #[test]
+    fn peer_serving_options_forwards_only_raw_cli_adapter_dirs_and_excludes_rank0_config() {
+        use clap::{CommandFactory, FromArgMatches};
+        use crate::cli::{Cli, Command};
+        use crate::config::Configuration;
+
+        let config = Configuration::parse(
+            "[paths]\nadapter_dirs = ['~/rank0-only-adapters', '/rank0/local-adapters']\n",
+        )
+        .unwrap();
+        let home = Path::new("/home/rank0-user");
+
+        // 1. Explicit CLI `--adapter-dir` entries are forwarded verbatim (preserving `~` for
+        //    each peer to expand against its own `$HOME`) while rank 0's `[paths].adapter_dirs`
+        //    remain local to rank 0.
+        let matches = Cli::command()
+            .try_get_matches_from([
+                "flare",
+                "run",
+                "model.core",
+                "--hosts",
+                "peer1",
+                "--adapter-dir",
+                "~/shared-adapters",
+                "--adapter-dir",
+                "/tmp/adapters-b",
+            ])
+            .unwrap();
+        let mut cli = Cli::from_arg_matches(&matches).unwrap();
+        let raw_cli_adapter_dirs = match &cli.command {
+            Command::Run(run) => run.adapter_dirs.clone(),
+            _ => panic!("expected Run command"),
+        };
+        config.apply(&mut cli, &matches, home).unwrap();
+        let Command::Run(args) = cli.command else {
+            panic!("expected Run command");
+        };
+        // Rank 0 itself sees its expanded CLI dirs plus its configured `[paths].adapter_dirs`.
+        assert_eq!(
+            args.adapter_dirs,
+            vec![
+                PathBuf::from("/home/rank0-user/shared-adapters"),
+                PathBuf::from("/tmp/adapters-b"),
+                PathBuf::from("/home/rank0-user/rank0-only-adapters"),
+                PathBuf::from("/rank0/local-adapters"),
+            ]
+        );
+        let serving = peer_serving_options(&args, &raw_cli_adapter_dirs);
+        let pairs: Vec<(&str, &str)> = serving
+            .windows(2)
+            .filter(|w| w[0] == "--adapter-dir")
+            .map(|w| (w[0].as_str(), w[1].as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("--adapter-dir", "~/shared-adapters"),
+                ("--adapter-dir", "/tmp/adapters-b"),
+            ]
+        );
+
+        // 2. When no CLI `--adapter-dir` flags are passed, rank 0's `[paths].adapter_dirs` must
+        //    not be forwarded to peers at all.
+        let matches_no_cli = Cli::command()
+            .try_get_matches_from(["flare", "run", "model.core", "--hosts", "peer1"])
+            .unwrap();
+        let mut cli_no_cli = Cli::from_arg_matches(&matches_no_cli).unwrap();
+        let raw_none = match &cli_no_cli.command {
+            Command::Run(run) => run.adapter_dirs.clone(),
+            _ => panic!("expected Run command"),
+        };
+        assert!(raw_none.is_empty());
+        config.apply(&mut cli_no_cli, &matches_no_cli, home).unwrap();
+        let Command::Run(args_no_cli) = cli_no_cli.command else {
+            panic!("expected Run command");
+        };
+        assert_eq!(args_no_cli.adapter_dirs.len(), 2);
+        let serving_no_cli = peer_serving_options(&args_no_cli, &raw_none);
+        assert!(
+            !serving_no_cli.iter().any(|opt| opt == "--adapter-dir"),
+            "rank 0 [paths].adapter_dirs must not leak into peer_serving_options: {serving_no_cli:?}"
+        );
     }
 }

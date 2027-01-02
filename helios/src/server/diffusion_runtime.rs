@@ -1124,16 +1124,6 @@ pub(super) fn reap_cancelled_diffusion(
     changed
 }
 
-pub(super) fn admit_one_diffusion(
-    scheduler: &mut RequestScheduler,
-    waiting: &mut VecDeque<IncomingDiffusion>,
-    active: &mut [Option<ActiveDiffusion>],
-    metrics: &super::metrics::Metrics,
-    now_ns: u64,
-) -> Result<bool> {
-    admit_one_diffusion_for_cohort(scheduler, waiting, active, metrics, now_ns, None)
-}
-
 pub(super) fn admit_one_diffusion_for_cohort(
     scheduler: &mut RequestScheduler,
     waiting: &mut VecDeque<IncomingDiffusion>,
@@ -1809,6 +1799,13 @@ pub(crate) trait DiffusionExecutor: 'static {
     fn replay_wake_tuning(&mut self, _timeout: Duration) -> Result<()> {
         Ok(())
     }
+    fn apply_adapter_peers(
+        &mut self,
+        _target: &AdapterCohort,
+        _timeout: Duration,
+    ) -> Result<Option<crate::execution::AdapterSwitchOutcome>> {
+        Ok(None)
+    }
     fn close(&mut self) -> Shutdown;
 }
 
@@ -1884,15 +1881,23 @@ impl DiffusionExecutor for RankExecutor {
         RankExecutor::replay_wake_tuning(self, timeout)
     }
 
+    fn apply_adapter_peers(
+        &mut self,
+        target: &AdapterCohort,
+        timeout: Duration,
+    ) -> Result<Option<crate::execution::AdapterSwitchOutcome>> {
+        RankExecutor::apply_adapter_peers(self, target, timeout)
+    }
+
     fn close(&mut self) -> Shutdown {
         RankExecutor::close(self)
     }
 }
 
 use super::zero_kv_sleep::{
-    AdmissionGate, SLEEP_PHASE_AWAKE, SLEEP_PHASE_MASK, ZeroKvAdminCommand, ZeroKvSleepExecutor,
-    ZeroKvSleepHandles, check_transfer_health_with_phase, collect_async_transfer_health,
-    require_sleep_controller,
+    AdmissionGate, ChannelPauseGuard, SLEEP_PHASE_AWAKE, SLEEP_PHASE_MASK, ZeroKvAdminCommand,
+    ZeroKvSleepExecutor, ZeroKvSleepHandles, check_transfer_health_with_phase_and_pause,
+    collect_async_transfer_health, require_sleep_controller,
 };
 #[cfg(test)]
 use super::zero_kv_sleep::{SLEEP_PHASE_SLEEPING, SLEEP_PHASE_TRANSITIONING, set_sleep_phase};
@@ -1947,6 +1952,7 @@ struct DiffusionWorker {
     sleep_controller: Arc<OnceLock<Arc<dyn SleepController>>>,
     sleep_state: Arc<Mutex<SleepStatus>>,
     sleep_phase: Arc<AtomicU64>,
+    adapter_pause_epoch: Arc<AtomicU64>,
     adapter_controller: Arc<OnceLock<Arc<dyn AdapterController>>>,
     active_cohort: AdapterCohort,
     catalog: DiffusionCatalog,
@@ -1973,6 +1979,7 @@ impl DiffusionWorker {
         sleep_controller: Arc<OnceLock<Arc<dyn SleepController>>>,
         sleep_state: Arc<Mutex<SleepStatus>>,
         sleep_phase: Arc<AtomicU64>,
+        adapter_pause_epoch: Arc<AtomicU64>,
         adapter_controller: Arc<OnceLock<Arc<dyn AdapterController>>>,
     ) -> Self {
         let catalog = scheduler.catalog().clone();
@@ -1996,6 +2003,7 @@ impl DiffusionWorker {
             sleep_controller,
             sleep_state,
             sleep_phase,
+            adapter_pause_epoch,
             adapter_controller,
             active_cohort: AdapterCohort::base(),
             catalog,
@@ -2182,7 +2190,9 @@ impl DiffusionWorker {
         while idx < self.waiting.len() {
             if &self.waiting[idx].request.cohort == cohort {
                 let item = self.waiting.remove(idx).unwrap();
-                if !item.is_cancelled() {
+                if item.is_cancelled() {
+                    self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+                } else {
                     item.fail(&self.metrics, error.clone());
                 }
             } else {
@@ -2237,7 +2247,13 @@ impl DiffusionWorker {
             return Ok(true);
         };
         executor.synchronize_idle()?;
-        match controller.apply_cohort(&target) {
+        let switch_result = {
+            let _channel_pause = ChannelPauseGuard::enter(self.adapter_pause_epoch.as_ref());
+            super::models::apply_cohort_coordinated(controller.as_ref(), &target, |cohort, timeout| {
+                executor.apply_adapter_peers(cohort, timeout)
+            })
+        };
+        match switch_result {
             Ok(_outcome) => {
                 self.active_cohort = target;
                 while admit_one_diffusion_for_cohort(
@@ -2250,8 +2266,8 @@ impl DiffusionWorker {
                 )? {}
                 Ok(true)
             }
-            Err(err) => {
-                if !controller.has_undrained_work() && !controller.is_poisoned() {
+            Err((err, recoverable)) => {
+                if recoverable {
                     self.active_cohort = controller.active_cohort();
                     self.fail_waiting_cohort(&target, &err);
                     Ok(true)
@@ -2332,6 +2348,7 @@ impl DiffusionWorker {
             sleep_controller: self.sleep_controller.clone(),
             sleep_state: self.sleep_state.clone(),
             sleep_phase: self.sleep_phase.clone(),
+            adapter_pause_epoch: self.adapter_pause_epoch.clone(),
             metrics: self.metrics.clone(),
             healthy: self.healthy.clone(),
         }
@@ -2557,6 +2574,7 @@ pub struct DiffusionRuntime {
     sleep_controller: Arc<OnceLock<Arc<dyn SleepController>>>,
     sleep_state: Arc<Mutex<SleepStatus>>,
     sleep_phase: Arc<AtomicU64>,
+    adapter_pause_epoch: Arc<AtomicU64>,
     adapter_controller: Arc<OnceLock<Arc<dyn AdapterController>>>,
 }
 
@@ -2708,6 +2726,7 @@ impl DiffusionRuntime {
         let sleep_controller: Arc<OnceLock<Arc<dyn SleepController>>> = Arc::new(OnceLock::new());
         let sleep_state = Arc::new(Mutex::new(SleepStatus::default()));
         let sleep_phase = Arc::new(AtomicU64::new(SLEEP_PHASE_AWAKE));
+        let adapter_pause_epoch = Arc::new(AtomicU64::new(0));
         let adapter_controller: Arc<OnceLock<Arc<dyn AdapterController>>> =
             Arc::new(OnceLock::new());
 
@@ -2720,6 +2739,7 @@ impl DiffusionRuntime {
         let worker_sleep_controller = sleep_controller.clone();
         let worker_sleep_state = sleep_state.clone();
         let worker_sleep_phase = sleep_phase.clone();
+        let worker_adapter_pause_epoch = adapter_pause_epoch.clone();
         let worker_adapter_controller = adapter_controller.clone();
 
         let thread = thread::Builder::new()
@@ -2752,6 +2772,7 @@ impl DiffusionRuntime {
                     worker_sleep_controller,
                     worker_sleep_state,
                     worker_sleep_phase,
+                    worker_adapter_pause_epoch,
                     worker_adapter_controller,
                 );
                 // Narrow affinity only after RankExecutor and vision preparation have started
@@ -2835,6 +2856,7 @@ impl DiffusionRuntime {
                 sleep_controller,
                 sleep_state,
                 sleep_phase,
+                adapter_pause_epoch,
                 adapter_controller,
             }),
             result => {
@@ -2892,8 +2914,9 @@ impl DiffusionRuntime {
         {
             return false;
         }
-        check_transfer_health_with_phase(
+        check_transfer_health_with_phase_and_pause(
             self.sleep_phase.as_ref(),
+            self.adapter_pause_epoch.as_ref(),
             || super::runtime::check_async_transfers_health(&self.metrics).is_ok(),
             || super::runtime::check_async_transfers_fatal_only(&self.metrics).is_ok(),
         )
@@ -6186,7 +6209,7 @@ pub(crate) mod tests {
         // Simulate a probe that reads Awake (gen=0), pauses while a full sleep -> wake
         // cycle completes (ending back at Awake with gen=4), fails its stale strict check,
         // and retries against the new generation where the channel is healthy again.
-        let healthy = check_transfer_health_with_phase(
+        let healthy = super::super::zero_kv_sleep::check_transfer_health_with_phase(
             phase.as_ref(),
             || {
                 let n = strict_counter.fetch_add(1, Ordering::AcqRel);
@@ -6206,7 +6229,7 @@ pub(crate) mod tests {
         assert_eq!(strict_calls.load(Ordering::Acquire), 2);
 
         // When no phase transition occurred, a strict failure must return false immediately.
-        let unchanged = check_transfer_health_with_phase(phase.as_ref(), || false, || true);
+        let unchanged = super::super::zero_kv_sleep::check_transfer_health_with_phase(phase.as_ref(), || false, || true);
         assert!(!unchanged);
     }
 
@@ -7353,5 +7376,35 @@ pub(crate) mod tests {
         let shutdown = runtime.close();
         assert!(shutdown.drained);
         assert!(shutdown.error.is_some());
+    }
+
+    #[test]
+    fn diffusion_health_tolerates_adapter_pause_epoch_without_blocking_admission() {
+        let phase = AtomicU64::new(SLEEP_PHASE_AWAKE);
+        let pause_epoch = AtomicU64::new(0);
+        assert!(!check_transfer_health_with_phase_and_pause(
+            &phase,
+            &pause_epoch,
+            || false,
+            || true,
+        ));
+        {
+            let _guard = ChannelPauseGuard::enter(&pause_epoch);
+            assert_eq!(pause_epoch.load(Ordering::Acquire) & 1, 1);
+            assert!(check_transfer_health_with_phase_and_pause(
+                &phase,
+                &pause_epoch,
+                || false,
+                || true,
+            ));
+            // Fatal channel fault must still fail health even while adapter switching pauses channels.
+            assert!(!check_transfer_health_with_phase_and_pause(
+                &phase,
+                &pause_epoch,
+                || false,
+                || false,
+            ));
+        }
+        assert_eq!(pause_epoch.load(Ordering::Acquire) & 1, 0);
     }
 }

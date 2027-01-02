@@ -20,7 +20,7 @@ use std::{
 use std::os::unix::fs::MetadataExt;
 
 use super::{
-    ResolvedAllocation,
+    PartitionClusterContext, ResolvedAllocation,
     driver::{
         Access, AllocationProperties, CU_STREAM_NON_BLOCKING, Driver, Handle, Location,
     },
@@ -34,7 +34,7 @@ use crate::{
     core::{
         cache,
         schema::{
-            ContractMode, SignedInitializerSpan, base_span_metadata_commitment,
+            ContractMode, RankSignedInitializers, base_span_metadata_commitment,
             validate_contract_mode,
         },
     },
@@ -124,6 +124,7 @@ struct LoadedAdapterRank {
     device: i32,
     rank: usize,
     host_vmm: bool,
+    partition_cluster: Option<PartitionClusterContext>,
     source_path: PathBuf,
     base_va_spans: Vec<(u64, u64)>,
     allocations: Vec<AdapterAllocationSpec>,
@@ -710,11 +711,14 @@ pub struct NativeAdapterController {
     base_model_identity: String,
     base_architecture: [i32; 2],
     base_tensor_parallel: u32,
+    /// Global TP rank ordinals owned by this process (e.g. `[0, 1]` for single-host TP=2,
+    /// `[0]` on host 0 and `[1]` on host 1 for multi-host TP=2).
+    local_rank_ordinals: Vec<usize>,
     ranks: Vec<Weak<Mutex<RankVmmState>>>,
     /// Per-rank mapped non-pinned fixed allocations sorted by ascending base virtual address.
     base_allocations: Vec<Vec<(String, u64, usize)>>,
     base_reservations: Vec<Vec<(u64, u64)>>,
-    base_initializers: Vec<Vec<SignedInitializerSpan>>,
+    base_initializers: Vec<RankSignedInitializers>,
     adapter_roots: Vec<PathBuf>,
     trust: AdapterTrustPolicy,
     discovery_cache: Mutex<Option<DiscoveryCache>>,
@@ -727,14 +731,34 @@ impl NativeAdapterController {
         base_model_identity: String,
         base_architecture: [i32; 2],
         base_tensor_parallel: u32,
+        local_rank_ordinals: Vec<usize>,
         ranks: Vec<Weak<Mutex<RankVmmState>>>,
         base_allocations: Vec<HashMap<String, (u64, usize)>>,
         base_reservations: Vec<Vec<(u64, u64)>>,
-        base_initializers: Vec<Vec<SignedInitializerSpan>>,
+        base_initializers: Vec<RankSignedInitializers>,
         adapter_roots: Vec<PathBuf>,
         trust: AdapterTrustPolicy,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>> {
         let rank_count = ranks.len();
+        if local_rank_ordinals.len() != rank_count {
+            return Err(invalid(format!(
+                "adapter controller local_rank_ordinals length {} does not match local rank count {rank_count}",
+                local_rank_ordinals.len()
+            )));
+        }
+        let mut seen_ordinals = std::collections::HashSet::with_capacity(rank_count);
+        for &ordinal in &local_rank_ordinals {
+            if !seen_ordinals.insert(ordinal) {
+                return Err(invalid(format!(
+                    "adapter controller contains duplicate local rank ordinal {ordinal}"
+                )));
+            }
+            if ordinal >= base_tensor_parallel as usize {
+                return Err(invalid(format!(
+                    "adapter controller local rank ordinal {ordinal} is outside base tensor_parallel {base_tensor_parallel}"
+                )));
+            }
+        }
         let base_allocations: Vec<Vec<(String, u64, usize)>> = base_allocations
             .into_iter()
             .map(|rank_map| {
@@ -747,10 +771,11 @@ impl NativeAdapterController {
                 sorted
             })
             .collect();
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             base_model_identity,
             base_architecture,
             base_tensor_parallel,
+            local_rank_ordinals,
             ranks,
             base_allocations,
             base_reservations,
@@ -765,7 +790,7 @@ impl NativeAdapterController {
                 poisoned: false,
                 undrained: false,
             }),
-        })
+        }))
     }
 
     /// Verify every `AdapterBaseSpan` for one rank against its mapped non-pinned fixed
@@ -916,18 +941,20 @@ impl NativeAdapterController {
             return None;
         }
         let ranks = verified_core.ranks();
-        if ranks.len() != self.ranks.len() {
+        if self.local_rank_ordinals.is_empty() || ranks.len() < self.local_rank_ordinals.len() {
             return None;
         }
-        // Verify base weight spans against this loaded base core's signed metadata so
-        // incompatible builds (e.g. BF16 vs MXFP8 sharing base_model_identity) are filtered out.
-        for (rank_idx, rank_body) in ranks.iter().enumerate() {
-            let base_alloc_owned = self.base_allocations.get(rank_idx)?;
+        // Verify base weight spans for each local TP rank against this loaded base core's signed
+        // metadata so incompatible builds (e.g. BF16 vs MXFP8 sharing base_model_identity) are
+        // filtered out on both single-host and multi-host TP deployments.
+        for (local_idx, &global_rank) in self.local_rank_ordinals.iter().enumerate() {
+            let rank_body = ranks.iter().find(|r| r.rank as usize == global_rank)?;
+            let base_alloc_owned = self.base_allocations.get(local_idx)?;
             let base_allocs: Vec<(&str, u64, usize)> = base_alloc_owned
                 .iter()
                 .map(|(name, addr, nbytes)| (name.as_str(), *addr, *nbytes))
                 .collect();
-            self.verify_rank_base_spans(&id, rank_idx, &rank_body.adapter_base_spans, &base_allocs)
+            self.verify_rank_base_spans(&id, local_idx, &rank_body.adapter_base_spans, &base_allocs)
                 .ok()?;
         }
         let model_contract = deployment
@@ -1080,16 +1107,38 @@ impl NativeAdapterController {
             ));
         }
         let rank_bodies = verified_core.ranks();
-        if rank_bodies.len() != rank_locks.len() {
+        if self.local_rank_ordinals.is_empty() {
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                "base model has no VMM-managed ranks for dynamic adapters",
+            ));
+        }
+        if rank_bodies.len() < self.local_rank_ordinals.len() {
             return Err(Error::admission(
                 AdmissionError::Invalid,
                 format!(
-                    "adapter '{}' rank count {} does not match base rank count {}",
+                    "adapter '{}' rank count {} is smaller than local rank count {}",
                     info.id,
                     rank_bodies.len(),
-                    rank_locks.len()
+                    self.local_rank_ordinals.len()
                 ),
             ));
+        }
+        let mut selected_indices = Vec::with_capacity(self.local_rank_ordinals.len());
+        for &global_rank in &self.local_rank_ordinals {
+            let pos = rank_bodies
+                .iter()
+                .position(|r| r.rank as usize == global_rank)
+                .ok_or_else(|| {
+                    Error::admission(
+                        AdmissionError::Invalid,
+                        format!(
+                            "adapter '{}' is missing rank {global_rank} required by this host",
+                            info.id
+                        ),
+                    )
+                })?;
+            selected_indices.push(pos);
         }
         let model_contract = deployment
             .contract
@@ -1102,18 +1151,28 @@ impl NativeAdapterController {
 
         // Capture base spans and staging buffer name before consuming `payload_core`.
         let staging_buffer_name = adapter_info.staging_buffer.clone();
-        let rank_base_spans: Vec<Vec<super::protobuf::wire::AdapterBaseSpan>> = rank_bodies
+        let rank_base_spans: Vec<Vec<super::protobuf::wire::AdapterBaseSpan>> = selected_indices
             .iter()
-            .map(|r| r.adapter_base_spans.clone())
+            .map(|&idx| rank_bodies[idx].adapter_base_spans.clone())
             .collect();
         let model_graphs = model_contract.graphs.clone();
 
-        let (source, rank_cores) = payload_core.into_parts();
+        let (source, mut all_rank_cores) = payload_core.into_parts();
         let retained_files = source.retained_files()?;
+        let mut rank_core_slots: Vec<Option<super::format::Core>> =
+            all_rank_cores.drain(..).map(Some).collect();
+        let mut local_rank_cores = Vec::with_capacity(selected_indices.len());
+        for idx in selected_indices {
+            local_rank_cores.push(
+                rank_core_slots[idx]
+                    .take()
+                    .ok_or_else(|| invalid("duplicate local rank ordinal in adapter controller"))?,
+            );
+        }
 
-        let mut loaded_ranks = Vec::with_capacity(rank_cores.len());
+        let mut loaded_ranks = Vec::with_capacity(local_rank_cores.len());
         for (rank_idx, (rank_core, base_spans)) in
-            rank_cores.into_iter().zip(rank_base_spans).enumerate()
+            local_rank_cores.into_iter().zip(rank_base_spans).enumerate()
         {
             let vmm = rank_locks[rank_idx].lock().unwrap_or_else(|e| e.into_inner());
             let view = vmm.adapter_view();
@@ -1418,6 +1477,8 @@ impl NativeAdapterController {
             let execution_context = view.execution_context;
             let device = view.device;
             let rank = view.rank;
+            let host_vmm = view.host_vmm;
+            let partition_cluster = view.compute_partition;
             let (modules, functions, function_symbols) = unsafe {
                 super::load_adapter_rank_modules(
                     &driver,
@@ -1436,7 +1497,8 @@ impl NativeAdapterController {
                 execution_context,
                 device,
                 rank,
-                host_vmm: false,
+                host_vmm,
+                partition_cluster,
                 source_path: info.path.clone(),
                 base_va_spans,
                 allocations: adapter_allocs,
@@ -1463,6 +1525,7 @@ impl NativeAdapterController {
 impl LoadedAdapterRank {
     /// Lazily instantiate one cached `PhaseGraphState` on `execution_context` while this rank's
     /// VMM allocations are mapped, returning its `CUgraphExec` handle.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn ensure_executable(
         driver: &Driver,
         execution_context: Handle,
@@ -1471,6 +1534,7 @@ impl LoadedAdapterRank {
         functions: &HashMap<usize, Handle>,
         function_symbols: &HashMap<usize, String>,
         reference_allocations: &HashMap<String, ResolvedAllocation>,
+        partition_cluster: Option<PartitionClusterContext>,
         host_vmm: bool,
         phase_state: &mut PhaseGraphState,
     ) -> Result<Handle> {
@@ -1488,6 +1552,7 @@ impl LoadedAdapterRank {
                 functions,
                 function_symbols,
                 reference_allocations,
+                partition_cluster,
                 host_vmm,
             )?
         };
@@ -1508,6 +1573,7 @@ impl LoadedAdapterRank {
                 &self.functions,
                 &self.function_symbols,
                 &self.reference_allocations,
+                self.partition_cluster,
                 self.host_vmm,
                 phase_state,
             )?
@@ -1532,6 +1598,7 @@ impl LoadedAdapterRank {
                 &self.functions,
                 &self.function_symbols,
                 &self.reference_allocations,
+                self.partition_cluster,
                 self.host_vmm,
                 target.phase_mut(phase),
             )
@@ -1863,6 +1930,41 @@ impl AdapterController for NativeAdapterController {
             }
         }
 
+        // Pause persistent workers and async-transfer channels across every rank before any
+        // `cuCtxSynchronize`, in-place base weight reload, or adapter VMM mapping runs.
+        // Any pause error fails closed (poisoning the controller and marking undrained work on
+        // `ExecutionError::Drain`) matching VMM sleep/ballooning invariants.
+        for rank in &rank_locks {
+            let vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = vmm.pause_workers() {
+                state.poisoned = true;
+                if matches!(err, Error::Execution(ExecutionError::Drain(_))) {
+                    state.undrained = true;
+                }
+                return Err(err);
+            }
+        }
+
+        let resume_all_workers = |state: &mut AdapterControllerState| -> Result<()> {
+            let mut first_err: Option<Error> = None;
+            for rank in &rank_locks {
+                let vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(err) = vmm.resume_workers() {
+                    if matches!(err, Error::Execution(ExecutionError::Drain(_))) {
+                        state.undrained = true;
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                state.poisoned = true;
+                return Err(err);
+            }
+            Ok(())
+        };
+
         let mut restored_base = false;
         let mut reloaded_bytes = 0u64;
         let needs_restore = !state.active.is_base()
@@ -1877,10 +1979,18 @@ impl AdapterController for NativeAdapterController {
                     .dirty_va_ranges
                     .get(rank_idx)
                     .and_then(Option::as_deref);
-                let reload_res = match vmm.reload_base_weights_in_place(dirty_slice) {
+                let reload_res = match vmm.reload_base_weights_in_place_paused(dirty_slice) {
                     Ok(bytes) => Ok(bytes),
-                    Err(_selective_err) if dirty_slice.is_some() => {
-                        vmm.reload_base_weights_in_place(None)
+                    Err(selective_err)
+                        if dirty_slice.is_some()
+                            && !matches!(
+                                selective_err,
+                                Error::Execution(
+                                    ExecutionError::Drain(_) | ExecutionError::Driver(_)
+                                )
+                            ) =>
+                    {
+                        vmm.reload_base_weights_in_place_paused(None)
                     }
                     Err(err) => Err(err),
                 };
@@ -1893,6 +2003,12 @@ impl AdapterController for NativeAdapterController {
                     }
                     Err(err) => {
                         state.poisoned = true;
+                        if matches!(
+                            err,
+                            Error::Execution(ExecutionError::Drain(_) | ExecutionError::Driver(_))
+                        ) {
+                            state.undrained = true;
+                        }
                         return Err(err);
                     }
                 }
@@ -1902,6 +2018,7 @@ impl AdapterController for NativeAdapterController {
         }
 
         if target.is_base() {
+            resume_all_workers(&mut state)?;
             return Ok(AdapterSwitchOutcome {
                 switched: true,
                 restored_base,
@@ -1916,9 +2033,13 @@ impl AdapterController for NativeAdapterController {
         {
             let state = &mut *state;
             for entry in target.entries() {
-                let adapter = state.loaded.get(&entry.core_id).ok_or_else(|| {
-                    invalid(format!("loaded adapter '{}' missing from cache", entry.id))
-                })?;
+                let Some(adapter) = state.loaded.get(&entry.core_id) else {
+                    let _ = resume_all_workers(state);
+                    return Err(invalid(format!(
+                        "loaded adapter '{}' missing from cache",
+                        entry.id
+                    )));
+                };
                 for (rank_idx, rank) in adapter.ranks.iter().enumerate() {
                     if let Some(Some(dirty)) = state.dirty_va_ranges.get_mut(rank_idx) {
                         union_va_ranges(dirty, &rank.base_va_spans);
@@ -1960,6 +2081,7 @@ impl AdapterController for NativeAdapterController {
         match apply_result {
             Ok(()) => {
                 state.active = target.clone();
+                resume_all_workers(&mut state)?;
                 Ok(AdapterSwitchOutcome {
                     switched: true,
                     restored_base,
@@ -1982,8 +2104,14 @@ impl AdapterController for NativeAdapterController {
                 // error so no out-of-span or partial write can survive.
                 for (rank_idx, rank) in rank_locks.iter().enumerate() {
                     let mut vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
-                    if vmm.reload_base_weights_in_place(None).is_err() {
+                    if let Err(reload_err) = vmm.reload_base_weights_in_place_paused(None) {
                         state.poisoned = true;
+                        if matches!(
+                            reload_err,
+                            Error::Execution(ExecutionError::Drain(_) | ExecutionError::Driver(_))
+                        ) {
+                            state.undrained = true;
+                        }
                         return Err(err);
                     }
                     if let Some(slot) = state.dirty_va_ranges.get_mut(rank_idx) {
@@ -1991,6 +2119,7 @@ impl AdapterController for NativeAdapterController {
                     }
                 }
                 state.active = AdapterCohort::base();
+                let _ = resume_all_workers(&mut state);
                 Err(err)
             }
         }
@@ -2625,6 +2754,7 @@ mod tests {
                 device: 0,
                 rank: 0,
                 host_vmm: false,
+                partition_cluster: None,
                 source_path: PathBuf::new(),
                 base_va_spans: Vec::new(),
                 allocations: Vec::new(),
@@ -2769,6 +2899,7 @@ mod tests {
             device: 0,
             rank: 0,
             host_vmm: false,
+            partition_cluster: None,
             source_path: PathBuf::new(),
             base_va_spans: vec![(0x800_0000_0000, 0x800_0000_1000)],
             allocations: vec![AdapterAllocationSpec {
@@ -2894,6 +3025,7 @@ mod tests {
                 device: 0,
                 rank: 0,
                 host_vmm: false,
+                partition_cluster: None,
                 source_path: PathBuf::new(),
                 base_va_spans: vec![(0x800_0000_0000, 0x800_0000_1000)],
                 allocations: vec![AdapterAllocationSpec {
@@ -2935,13 +3067,15 @@ mod tests {
             "test-model".into(),
             [12, 0],
             1,
+            vec![0],
             vec![Arc::downgrade(&rank_vmm)],
             vec![HashMap::new()],
             vec![Vec::new()],
-            vec![Vec::new()],
+            vec![RankSignedInitializers::default()],
             Vec::new(),
             AdapterTrustPolicy::new(Vec::new(), Vec::new()),
-        );
+        )
+        .unwrap();
         ctrl.state
             .lock()
             .unwrap()
@@ -2965,7 +3099,7 @@ mod tests {
 
         // Switching back to Base triggers selective reload on dirty VA (0x800_0000_0000..0x800_0000_1000)
         // which is uncovered by `DeviceLoadPlan::empty()`, so selective reload fails and MUST fall
-        // back to `reload_base_weights_in_place(None)` cleanly without poisoning.
+        // back to `reload_base_weights_in_place_paused(None)` cleanly without poisoning.
         let back = ctrl.apply_cohort(&AdapterCohort::base()).unwrap();
         assert!(back.switched && back.restored_base);
         assert_eq!(ctrl.active_cohort(), AdapterCohort::base());
@@ -2995,13 +3129,15 @@ mod tests {
             "test-model".into(),
             [12, 0],
             1,
+            vec![0],
             vec![Arc::downgrade(&rank_no_reload)],
             vec![HashMap::new()],
             vec![Vec::new()],
-            vec![Vec::new()],
+            vec![RankSignedInitializers::default()],
             Vec::new(),
             AdapterTrustPolicy::new(Vec::new(), Vec::new()),
-        );
+        )
+        .unwrap();
         {
             let mut st = ctrl_no_reload.state.lock().unwrap();
             st.active = cohort_a.clone();
@@ -3043,9 +3179,11 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             vec![tmp.0.clone()],
             AdapterTrustPolicy::new(Vec::new(), Vec::new()),
-        );
+        )
+        .unwrap();
 
         // Seed cache via first scan, then inject a synthetic cached entry under the same fingerprint.
         assert!(ctrl.discover_compatible().is_empty());
@@ -3081,18 +3219,21 @@ mod tests {
         let payload_id = [0xab; 32];
         // Base rank stores weights at 0x880_0000_0000 under `device-124`, while the adapter's old
         // export-time allocation name `device-109` now belongs to a scratch buffer at another VA.
-        let inits = vec![SignedInitializerSpan {
-            allocation: "device-124".into(),
-            destination_offset: 0,
-            payload_id,
-            source_offset: 4096,
-            nbytes: 16384,
-        }];
+        let inits = RankSignedInitializers::from_spans(vec![
+            crate::core::schema::SignedInitializerSpan {
+                allocation: "device-124".into(),
+                destination_offset: 0,
+                payload_id,
+                source_offset: 4096,
+                nbytes: 16384,
+            },
+        ]);
         let ctrl = NativeAdapterController::new(
             "org/model".into(),
             [12, 0],
             1,
-            Vec::new(),
+            vec![0],
+            vec![Weak::new()],
             vec![HashMap::from([
                 ("device-109".to_owned(), (0x802_cb40_0000, 0x20_0000)),
                 ("device-124".to_owned(), (0x880_0000_0000, 16384)),
@@ -3101,7 +3242,8 @@ mod tests {
             vec![inits.clone()],
             Vec::new(),
             AdapterTrustPolicy::new(Vec::new(), Vec::new()),
-        );
+        )
+        .unwrap();
         let base_allocs: Vec<(&str, u64, usize)> = ctrl.base_allocations[0]
             .iter()
             .map(|(n, a, s)| (n.as_str(), *a, *s))
@@ -3164,5 +3306,394 @@ mod tests {
             ..renamed_span
         };
         assert!(ctrl.verify_rank_base_spans("style-a", 0, &[empty], &base_allocs).is_err());
+    }
+
+    #[test]
+    fn native_adapter_controller_new_fails_closed_on_invalid_rank_ordinals() {
+        let driver = Arc::new(Driver::test_stub());
+        let rank_vmm = Arc::new(Mutex::new(RankVmmState::test_for_adapter(
+            driver,
+            0x1000usize as Handle,
+            0x2000usize as Handle,
+            0,
+            Vec::new(),
+            None,
+        )));
+
+        // Length mismatch (2 ordinals for 1 local rank) must fail closed instead of falling back.
+        let err = NativeAdapterController::new(
+            "org/model".into(),
+            [12, 0],
+            2,
+            vec![0, 1],
+            vec![Arc::downgrade(&rank_vmm)],
+            vec![HashMap::new()],
+            vec![Vec::new()],
+            vec![RankSignedInitializers::default()],
+            Vec::new(),
+            AdapterTrustPolicy::new(Vec::new(), Vec::new()),
+        )
+        .err()
+        .expect("length mismatch must fail");
+        assert!(err.to_string().contains("local_rank_ordinals"));
+
+        // Duplicate ordinal fails closed.
+        let err = NativeAdapterController::new(
+            "org/model".into(),
+            [12, 0],
+            2,
+            vec![1, 1],
+            vec![Arc::downgrade(&rank_vmm), Arc::downgrade(&rank_vmm)],
+            vec![HashMap::new(), HashMap::new()],
+            vec![Vec::new(), Vec::new()],
+            vec![
+                RankSignedInitializers::default(),
+                RankSignedInitializers::default(),
+            ],
+            Vec::new(),
+            AdapterTrustPolicy::new(Vec::new(), Vec::new()),
+        )
+        .err()
+        .expect("duplicate ordinal must fail");
+        assert!(err.to_string().contains("duplicate"));
+
+        // Out-of-range ordinal (>= base_tensor_parallel) fails closed.
+        let err = NativeAdapterController::new(
+            "org/model".into(),
+            [12, 0],
+            2,
+            vec![2],
+            vec![Arc::downgrade(&rank_vmm)],
+            vec![HashMap::new()],
+            vec![Vec::new()],
+            vec![RankSignedInitializers::default()],
+            Vec::new(),
+            AdapterTrustPolicy::new(Vec::new(), Vec::new()),
+        )
+        .err()
+        .expect("out-of-range ordinal must fail");
+        assert!(err.to_string().contains("outside base tensor_parallel"));
+
+        // Valid multi-host peer ordinal (rank 1 of TP=2) succeeds and records ordinal [1].
+        let peer_ctrl = NativeAdapterController::new(
+            "org/model".into(),
+            [12, 0],
+            2,
+            vec![1],
+            vec![Arc::downgrade(&rank_vmm)],
+            vec![HashMap::new()],
+            vec![Vec::new()],
+            vec![RankSignedInitializers::default()],
+            Vec::new(),
+            AdapterTrustPolicy::new(Vec::new(), Vec::new()),
+        )
+        .unwrap();
+        assert_eq!(peer_ctrl.base_tensor_parallel, 2);
+        assert_eq!(peer_ctrl.local_rank_ordinals, vec![1]);
+    }
+
+    #[test]
+    fn apply_cohort_pauses_resumes_persistent_worker_and_fails_closed_on_pause_drain_error() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+        static WORKER_STREAM_STUCK: AtomicBool = AtomicBool::new(false);
+        static GRAPH_LAUNCHES: AtomicUsize = AtomicUsize::new(0);
+        static CTX_SYNCS: AtomicUsize = AtomicUsize::new(0);
+        static STOP_FLAG_PTR: AtomicUsize = AtomicUsize::new(0);
+        static SAW_PAUSED_AT_SYNC: AtomicBool = AtomicBool::new(false);
+
+        unsafe extern "C" fn stub_graph_launch(_exec: Handle, _stream: Handle) -> std::ffi::c_int {
+            GRAPH_LAUNCHES.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn stub_stream_query(_stream: Handle) -> std::ffi::c_int {
+            if WORKER_STREAM_STUCK.load(Ordering::SeqCst) {
+                600 // CUDA_ERROR_NOT_READY
+            } else {
+                0
+            }
+        }
+        unsafe extern "C" fn stub_ctx_sync() -> std::ffi::c_int {
+            CTX_SYNCS.fetch_add(1, Ordering::SeqCst);
+            let ptr = STOP_FLAG_PTR.load(Ordering::SeqCst) as *const AtomicU32;
+            if !ptr.is_null() && unsafe { (&*ptr).load(Ordering::Acquire) } == 1 {
+                SAW_PAUSED_AT_SYNC.store(true, Ordering::SeqCst);
+            }
+            0
+        }
+
+        let mut stub = Driver::test_stub();
+        stub.graph_launch = stub_graph_launch;
+        stub.stream_query = stub_stream_query;
+        stub.context_sync = stub_ctx_sync;
+        let driver = Arc::new(stub);
+
+        let stop_flag = Box::new(AtomicU32::new(0));
+        let stop_flag_addr = (&*stop_flag as *const AtomicU32) as usize;
+        STOP_FLAG_PTR.store(stop_flag_addr, Ordering::SeqCst);
+        WORKER_STREAM_STUCK.store(false, Ordering::SeqCst);
+        GRAPH_LAUNCHES.store(0, Ordering::SeqCst);
+        CTX_SYNCS.store(0, Ordering::SeqCst);
+        SAW_PAUSED_AT_SYNC.store(false, Ordering::SeqCst);
+
+        let worker = super::super::persistent_worker::PersistentWorkerRuntime::new_with_timeout(
+            "test_worker".into(),
+            2,
+            Arc::clone(&driver),
+            0x1000usize as Handle,
+            0x3000usize as Handle,
+            0x4000usize as Handle,
+            stop_flag_addr,
+            0,
+            0,
+            std::time::Duration::from_millis(5),
+        );
+        worker.start().unwrap();
+        assert_eq!(worker.state(), super::super::WorkerState::Running);
+
+        let rank_vmm = Arc::new(Mutex::new(RankVmmState::test_for_adapter(
+            Arc::clone(&driver),
+            0x1000usize as Handle,
+            0x2000usize as Handle,
+            0,
+            Vec::new(),
+            Some(super::super::sleep::DeviceReloadPlan {
+                source_path: PathBuf::from("/nonexistent"),
+                device_plan: DeviceLoadPlan::empty(),
+                relocations: Vec::new(),
+                capacity_target: None,
+                tuning_output_spans: Vec::new(),
+                cold_wake: None,
+            }),
+        )));
+        rank_vmm
+            .lock()
+            .unwrap()
+            .test_set_persistent_worker(Some(Arc::clone(&worker)));
+
+        let ctrl = NativeAdapterController::new(
+            "org/model".into(),
+            [12, 0],
+            1,
+            vec![0],
+            vec![Arc::downgrade(&rank_vmm)],
+            vec![HashMap::new()],
+            vec![Vec::new()],
+            vec![RankSignedInitializers::default()],
+            Vec::new(),
+            AdapterTrustPolicy::new(Vec::new(), Vec::new()),
+        )
+        .unwrap();
+
+        let cohort_a = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+            id: "a".into(),
+            adapter_name: "a".into(),
+            core_id: [0x11; 32],
+            scale: 1.0,
+        }])
+        .unwrap();
+
+        // 1. Healthy switch back to Base pauses persistent worker BEFORE cuCtxSynchronize and
+        //    resumes it back to Running on completion.
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.active = cohort_a.clone();
+            st.dirty_va_ranges = vec![None];
+        }
+        let outcome = ctrl.apply_cohort(&AdapterCohort::base()).unwrap();
+        assert!(outcome.switched && outcome.restored_base);
+        assert!(
+            SAW_PAUSED_AT_SYNC.load(Ordering::SeqCst),
+            "persistent worker must be paused before cuCtxSynchronize runs"
+        );
+        assert_eq!(worker.state(), super::super::WorkerState::Running);
+        assert!(!ctrl.is_poisoned());
+        assert!(!ctrl.has_undrained_work());
+
+        // 2. Failed pause_workers() (drain timeout -> ExecutionError::Drain) must fail closed by
+        //    setting BOTH poisoned and undrained instead of returning a recoverable error.
+        WORKER_STREAM_STUCK.store(true, Ordering::SeqCst);
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.active = cohort_a;
+            st.dirty_va_ranges = vec![None];
+        }
+        let err = ctrl.apply_cohort(&AdapterCohort::base()).unwrap_err();
+        assert!(matches!(err, Error::Execution(ExecutionError::Drain(_))));
+        assert!(ctrl.is_poisoned(), "failed pause_workers must poison adapter controller");
+        assert!(
+            ctrl.has_undrained_work(),
+            "drain error in pause_workers must mark adapter controller undrained"
+        );
+        STOP_FLAG_PTR.store(0, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn reload_base_weights_driver_failure_marks_controller_poisoned_and_undrained() {
+        use super::super::sleep::DeviceReloadPlan;
+        use std::ffi::c_int;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static FAIL_RELOAD_SYNC: AtomicBool = AtomicBool::new(false);
+        static FAIL_PATCH_MEM_CREATE: AtomicBool = AtomicBool::new(false);
+
+        unsafe extern "C" fn stub_gran(
+            out: *mut usize,
+            _: *const AllocationProperties,
+            _: c_int,
+        ) -> c_int {
+            unsafe { *out = 4096 };
+            0
+        }
+        unsafe extern "C" fn stub_reserve(
+            out: *mut u64,
+            _: usize,
+            _: usize,
+            addr: u64,
+            _: u64,
+        ) -> c_int {
+            unsafe { *out = addr };
+            0
+        }
+        unsafe extern "C" fn stub_ctx_sync() -> c_int {
+            if FAIL_RELOAD_SYNC.load(Ordering::SeqCst) {
+                700 // CUDA_ERROR_ILLEGAL_ADDRESS -> ExecutionError::Driver
+            } else {
+                0
+            }
+        }
+        unsafe extern "C" fn stub_phys_create(
+            out: *mut u64,
+            _: usize,
+            _: *const AllocationProperties,
+            _: u64,
+        ) -> c_int {
+            if FAIL_PATCH_MEM_CREATE.load(Ordering::SeqCst) {
+                2 // CUDA_ERROR_OUT_OF_MEMORY
+            } else {
+                unsafe { *out = 0x5555 };
+                0
+            }
+        }
+        unsafe extern "C" fn stub_stream_create(
+            out: *mut Handle,
+            _: std::ffi::c_uint,
+        ) -> c_int {
+            unsafe { *out = 0x8888usize as Handle };
+            0
+        }
+
+        let mut stub = Driver::test_stub();
+        stub.granularity = stub_gran;
+        stub.reserve = stub_reserve;
+        stub.context_sync = stub_ctx_sync;
+        stub.physical_create = stub_phys_create;
+        stub.stream_create = stub_stream_create;
+        let driver = Arc::new(stub);
+
+        let make_ctrl = || {
+            let rank_vmm = Arc::new(Mutex::new(RankVmmState::test_for_adapter(
+                Arc::clone(&driver),
+                0x1000usize as Handle,
+                0x2000usize as Handle,
+                0,
+                Vec::new(),
+                Some(DeviceReloadPlan {
+                    source_path: PathBuf::from("/nonexistent"),
+                    device_plan: DeviceLoadPlan::empty(),
+                    relocations: Vec::new(),
+                    capacity_target: None,
+                    tuning_output_spans: Vec::new(),
+                    cold_wake: None,
+                }),
+            )));
+            let ctrl = NativeAdapterController::new(
+                "org/model".into(),
+                [12, 0],
+                1,
+                vec![0],
+                vec![Arc::downgrade(&rank_vmm)],
+                vec![HashMap::new()],
+                vec![Vec::new()],
+                vec![RankSignedInitializers::default()],
+                Vec::new(),
+                AdapterTrustPolicy::new(Vec::new(), Vec::new()),
+            )
+            .unwrap();
+            (rank_vmm, ctrl)
+        };
+
+        let cohort_a = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+            id: "a".into(),
+            adapter_name: "a".into(),
+            core_id: [0x11; 32],
+            scale: 1.0,
+        }])
+        .unwrap();
+
+        // 1. Direct base reload failure with `ExecutionError::Driver` sets both poisoned and undrained.
+        let (_rank_vmm_1, ctrl_1) = make_ctrl();
+        {
+            let mut st = ctrl_1.state.lock().unwrap();
+            st.active = cohort_a.clone();
+            st.dirty_va_ranges = vec![None];
+        }
+        FAIL_PATCH_MEM_CREATE.store(false, Ordering::SeqCst);
+        FAIL_RELOAD_SYNC.store(true, Ordering::SeqCst);
+        let err = ctrl_1.apply_cohort(&AdapterCohort::base()).unwrap_err();
+        assert!(matches!(err, Error::Execution(ExecutionError::Driver(_))));
+        assert!(ctrl_1.is_poisoned());
+        assert!(ctrl_1.has_undrained_work());
+
+        // 2. Fallback base reload failure with `ExecutionError::Driver` after a patch error sets
+        //    both poisoned and undrained.
+        let (rank_vmm_2, ctrl_2) = make_ctrl();
+        {
+            let mut st = ctrl_2.state.lock().unwrap();
+            st.loaded.insert(
+                [0x11; 32],
+                LoadedAdapter {
+                    ranks: vec![LoadedAdapterRank {
+                        rank_vmm: Arc::downgrade(&rank_vmm_2),
+                        driver: Arc::clone(&driver),
+                        context: 0x1000usize as Handle,
+                        execution_context: 0x2000usize as Handle,
+                        device: 0,
+                        rank: 0,
+                        host_vmm: false,
+                        partition_cluster: None,
+                        source_path: PathBuf::new(),
+                        base_va_spans: vec![(0x800_0000_0000, 0x800_0000_1000)],
+                        allocations: vec![AdapterAllocationSpec {
+                            name: "adapter_private".into(),
+                            fixed_va: 0xA00_0000_0000,
+                            nbytes: 4096,
+                            has_payload: false,
+                            is_staging: false,
+                            is_private: true,
+                        }],
+                        reference_allocations: HashMap::new(),
+                        device_plan: DeviceLoadPlan::empty(),
+                        relocations: Vec::new(),
+                        scale_address: None,
+                        modules: Vec::new(),
+                        functions: HashMap::new(),
+                        function_symbols: HashMap::new(),
+                        direct_phases: HashMap::new(),
+                        staged_targets: BTreeMap::new(),
+                        _retained_files: Vec::new(),
+                        undrained: false,
+                    }],
+                },
+            );
+        }
+        FAIL_PATCH_MEM_CREATE.store(true, Ordering::SeqCst);
+        FAIL_RELOAD_SYNC.store(true, Ordering::SeqCst);
+        let _err = ctrl_2.apply_cohort(&cohort_a).unwrap_err();
+        assert!(ctrl_2.is_poisoned());
+        assert!(ctrl_2.has_undrained_work());
+
+        FAIL_PATCH_MEM_CREATE.store(false, Ordering::SeqCst);
+        FAIL_RELOAD_SYNC.store(false, Ordering::SeqCst);
     }
 }

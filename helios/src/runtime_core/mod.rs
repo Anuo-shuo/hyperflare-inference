@@ -5846,17 +5846,27 @@ unsafe fn instantiate_adapter_graph(
     functions: &HashMap<usize, Handle>,
     function_symbols: &HashMap<usize, String>,
     reference_allocations: &HashMap<String, ResolvedAllocation>,
+    partition_cluster: Option<PartitionClusterContext>,
     host_vmm: bool,
 ) -> Result<Handle> {
     let device_sms = unsafe { device_sm_count(driver, device)? };
-    validate_graph_sm_bounds(
-        &graph_header.name,
-        graph_header.min_compute_sms,
-        graph_header.max_cluster_size,
-        device_sms,
-        false,
-        "",
-    )?;
+    if let Some(partition) = partition_cluster {
+        validate_graph_partition_bounds(
+            &graph_header.name,
+            graph_header.min_compute_sms,
+            graph_header.max_cluster_size,
+            partition,
+        )?;
+    } else {
+        validate_graph_sm_bounds(
+            &graph_header.name,
+            graph_header.min_compute_sms,
+            graph_header.max_cluster_size,
+            device_sms,
+            false,
+            "",
+        )?;
+    }
     let mut records = payload::RecordReader::Borrowed {
         bytes: graph_bytes,
         position: 0,
@@ -5880,6 +5890,7 @@ unsafe fn instantiate_adapter_graph(
         )?;
         let mut template = null_mut();
         let mut executable = null_mut();
+        let mut upload_stream = null_mut();
         let mut dynamic_shared: HashMap<usize, u32> = HashMap::new();
         for &fn_handle in functions.values() {
             let mut allowance = 0i32;
@@ -5894,6 +5905,21 @@ unsafe fn instantiate_adapter_graph(
             .map(|(&id, name)| (id, name.as_str()))
             .collect();
         let build_result = (|| -> Result<Handle> {
+            let (avail_sms, partition_sms, scope, effective_hint) =
+                if let Some(partition) = partition_cluster {
+                    driver.check(
+                        "cuStreamCreate(adapter_upload)",
+                        (driver.stream_create)(&mut upload_stream, CU_STREAM_NON_BLOCKING),
+                    )?;
+                    (
+                        partition.avail_sms,
+                        Some(partition.avail_sms),
+                        "partition",
+                        partition.codec_hint,
+                    )
+                } else {
+                    (device_sms, None, "device", "")
+                };
             driver.check(
                 "cuGraphCreate(adapter)",
                 (driver.graph_create)(&mut template, 0),
@@ -5904,12 +5930,12 @@ unsafe fn instantiate_adapter_graph(
                 graph_index: 0,
                 graph_name: &graph_header.name,
                 graph_context: context,
-                upload_stream: null_mut(),
-                avail_sms: device_sms,
-                partition_sms: None,
-                partition_cluster: None,
-                scope: "device",
-                effective_hint: "",
+                upload_stream,
+                avail_sms,
+                partition_sms,
+                partition_cluster,
+                scope,
+                effective_hint,
                 functions,
                 function_symbols: &function_symbol_refs,
                 events: None,
@@ -5939,6 +5965,14 @@ unsafe fn instantiate_adapter_graph(
                 )?;
                 nodes.push(result);
             }
+            if let Some(partition) = partition_cluster {
+                validate_graph_confirmed_cluster_size(
+                    &graph_header.name,
+                    graph_header.max_cluster_size,
+                    confirmed_max_cluster,
+                    partition,
+                )?;
+            }
             let mut edges_iter = decoded_edges.iter().copied();
             let _ = add_graph_edges_from(
                 driver,
@@ -5952,17 +5986,36 @@ unsafe fn instantiate_adapter_graph(
                         .ok_or_else(|| invalid("adapter graph edge count mismatch"))
                 },
             )?;
-            driver.check(
+            let instantiate_status =
+                (driver.graph_instantiate)(&mut executable, template, graph_header.flags);
+            check_partition_cluster_status(
+                driver,
                 "cuGraphInstantiateWithFlags(adapter)",
-                (driver.graph_instantiate)(&mut executable, template, graph_header.flags),
+                &graph_header.name,
+                instantiate_status,
+                partition_cluster,
             )?;
             driver.check(
                 "cuGraphUpload(adapter)",
-                (driver.graph_upload)(executable, null_mut()),
+                (driver.graph_upload)(executable, upload_stream),
             )?;
-            driver.check("cuCtxSynchronize(adapter_upload)", (driver.context_sync)())?;
+            if upload_stream.is_null() {
+                driver.check("cuCtxSynchronize(adapter_upload)", (driver.context_sync)())?;
+            } else {
+                driver.check(
+                    "cuStreamSynchronize(adapter_upload)",
+                    (driver.stream_sync)(upload_stream),
+                )?;
+            }
             driver.check("cuGraphDestroy(adapter)", (driver.graph_destroy)(template))?;
             template = null_mut();
+            if !upload_stream.is_null() {
+                driver.check(
+                    "cuStreamDestroy(adapter_upload)",
+                    (driver.stream_destroy)(upload_stream),
+                )?;
+                upload_stream = null_mut();
+            }
             Ok(executable)
         })();
         if let Err(err) = build_result {
@@ -5971,6 +6024,9 @@ unsafe fn instantiate_adapter_graph(
             }
             if !template.is_null() {
                 let _ = (driver.graph_destroy)(template);
+            }
+            if !upload_stream.is_null() {
+                let _ = (driver.stream_destroy)(upload_stream);
             }
             return Err(err);
         }
@@ -16251,5 +16307,210 @@ mod early_tuning_tests {
             vec![0u8; 64],
             reloc,
         )]));
+    }
+
+    #[test]
+    fn instantiate_adapter_graph_enforces_partition_bounds_and_upload_stream_lifecycle() {
+        use std::ffi::c_int;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        const MULTIPROCESSOR_COUNT_ATTR: c_int = 16;
+
+        static STREAM_CREATES: AtomicUsize = AtomicUsize::new(0);
+        static STREAM_SYNCS: AtomicUsize = AtomicUsize::new(0);
+        static STREAM_DESTROYS: AtomicUsize = AtomicUsize::new(0);
+        static CTX_SYNCS: AtomicUsize = AtomicUsize::new(0);
+        static GRAPH_DESTROYS: AtomicUsize = AtomicUsize::new(0);
+        static EXEC_DESTROYS: AtomicUsize = AtomicUsize::new(0);
+        static LAST_UPLOAD_STREAM_NONNULL: AtomicBool = AtomicBool::new(false);
+        static FAIL_UPLOAD: AtomicBool = AtomicBool::new(false);
+
+        unsafe extern "C" fn stub_device_attr(
+            value: *mut c_int,
+            attr: c_int,
+            _dev: c_int,
+        ) -> c_int {
+            if attr == MULTIPROCESSOR_COUNT_ATTR {
+                unsafe { *value = 128 };
+            } else {
+                unsafe { *value = 0 };
+            }
+            0
+        }
+        unsafe extern "C" fn stub_stream_create(out: *mut Handle, _flags: c_uint) -> c_int {
+            STREAM_CREATES.fetch_add(1, Ordering::SeqCst);
+            unsafe { *out = 0x5500usize as Handle };
+            0
+        }
+        unsafe extern "C" fn stub_stream_sync(_stream: Handle) -> c_int {
+            STREAM_SYNCS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn stub_stream_destroy(_stream: Handle) -> c_int {
+            STREAM_DESTROYS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn stub_ctx_sync() -> c_int {
+            CTX_SYNCS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn stub_graph_create(out: *mut Handle, _flags: c_uint) -> c_int {
+            unsafe { *out = 0x6600usize as Handle };
+            0
+        }
+        unsafe extern "C" fn stub_graph_destroy(_g: Handle) -> c_int {
+            GRAPH_DESTROYS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn stub_graph_instantiate(
+            out: *mut Handle,
+            _template: Handle,
+            _flags: u64,
+        ) -> c_int {
+            unsafe { *out = 0x7700usize as Handle };
+            0
+        }
+        unsafe extern "C" fn stub_graph_upload(_exec: Handle, stream: Handle) -> c_int {
+            LAST_UPLOAD_STREAM_NONNULL.store(!stream.is_null(), Ordering::SeqCst);
+            if FAIL_UPLOAD.load(Ordering::SeqCst) {
+                700
+            } else {
+                0
+            }
+        }
+        unsafe extern "C" fn stub_exec_destroy(_exec: Handle) -> c_int {
+            EXEC_DESTROYS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+
+        let mut stub = Driver::test_stub();
+        stub.device_attribute = stub_device_attr;
+        stub.stream_create = stub_stream_create;
+        stub.stream_sync = stub_stream_sync;
+        stub.stream_destroy = stub_stream_destroy;
+        stub.context_sync = stub_ctx_sync;
+        stub.graph_create = stub_graph_create;
+        stub.graph_destroy = stub_graph_destroy;
+        stub.graph_instantiate = stub_graph_instantiate;
+        stub.graph_upload = stub_graph_upload;
+        stub.executable_destroy = stub_exec_destroy;
+
+        let empty_header = |min_sms: u32| format::Graph {
+            name: "adapter_patch_test".into(),
+            flags: 0,
+            resource: String::new(),
+            node_count: 0,
+            edge_count: 0,
+            functions: Vec::new(),
+            min_compute_sms: min_sms,
+            max_cluster_size: 1,
+        };
+        let partition = PartitionClusterContext {
+            avail_sms: 40,
+            compute_coscheduled: Some(8),
+            structured_split: true,
+            codec_hint: "",
+        };
+
+        // 1. Partition SM floor violation fails before creating any CUDA stream or graph.
+        STREAM_CREATES.store(0, Ordering::SeqCst);
+        let err = unsafe {
+            instantiate_adapter_graph(
+                &stub,
+                0x1000usize as Handle,
+                0,
+                0,
+                &empty_header(64),
+                &[],
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                Some(partition),
+                false,
+            )
+        }
+        .unwrap_err();
+        assert!(err.to_string().contains("40"));
+        assert_eq!(STREAM_CREATES.load(Ordering::SeqCst), 0);
+
+        // 2. Partitioned instantiation creates, uploads on, syncs, and destroys a temporary stream.
+        STREAM_CREATES.store(0, Ordering::SeqCst);
+        STREAM_SYNCS.store(0, Ordering::SeqCst);
+        STREAM_DESTROYS.store(0, Ordering::SeqCst);
+        CTX_SYNCS.store(0, Ordering::SeqCst);
+        GRAPH_DESTROYS.store(0, Ordering::SeqCst);
+        FAIL_UPLOAD.store(false, Ordering::SeqCst);
+        let exec = unsafe {
+            instantiate_adapter_graph(
+                &stub,
+                0x1000usize as Handle,
+                0,
+                0,
+                &empty_header(32),
+                &[],
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                Some(partition),
+                false,
+            )
+        }
+        .unwrap();
+        assert_eq!(exec, 0x7700usize as Handle);
+        assert!(LAST_UPLOAD_STREAM_NONNULL.load(Ordering::SeqCst));
+        assert_eq!(STREAM_CREATES.load(Ordering::SeqCst), 1);
+        assert_eq!(STREAM_SYNCS.load(Ordering::SeqCst), 1);
+        assert_eq!(STREAM_DESTROYS.load(Ordering::SeqCst), 1);
+        assert_eq!(CTX_SYNCS.load(Ordering::SeqCst), 0);
+        assert_eq!(GRAPH_DESTROYS.load(Ordering::SeqCst), 1);
+
+        // 3. Upload error cleans up executable, template, and temporary upload stream.
+        STREAM_DESTROYS.store(0, Ordering::SeqCst);
+        GRAPH_DESTROYS.store(0, Ordering::SeqCst);
+        EXEC_DESTROYS.store(0, Ordering::SeqCst);
+        FAIL_UPLOAD.store(true, Ordering::SeqCst);
+        assert!(unsafe {
+            instantiate_adapter_graph(
+                &stub,
+                0x1000usize as Handle,
+                0,
+                0,
+                &empty_header(32),
+                &[],
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                Some(partition),
+                false,
+            )
+        }
+        .is_err());
+        assert_eq!(EXEC_DESTROYS.load(Ordering::SeqCst), 1);
+        assert_eq!(GRAPH_DESTROYS.load(Ordering::SeqCst), 1);
+        assert_eq!(STREAM_DESTROYS.load(Ordering::SeqCst), 1);
+
+        // 4. Unpartitioned instantiation uses null stream and cuCtxSynchronize.
+        STREAM_CREATES.store(0, Ordering::SeqCst);
+        CTX_SYNCS.store(0, Ordering::SeqCst);
+        FAIL_UPLOAD.store(false, Ordering::SeqCst);
+        let exec = unsafe {
+            instantiate_adapter_graph(
+                &stub,
+                0x1000usize as Handle,
+                0,
+                0,
+                &empty_header(32),
+                &[],
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                None,
+                false,
+            )
+        }
+        .unwrap();
+        assert_eq!(exec, 0x7700usize as Handle);
+        assert!(!LAST_UPLOAD_STREAM_NONNULL.load(Ordering::SeqCst));
+        assert_eq!(STREAM_CREATES.load(Ordering::SeqCst), 0);
+        assert_eq!(CTX_SYNCS.load(Ordering::SeqCst), 1);
     }
 }

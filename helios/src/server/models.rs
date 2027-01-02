@@ -506,18 +506,39 @@ pub(super) fn parse_request_adapters(
     Ok(specs)
 }
 
+pub(super) const ADAPTER_SWITCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn require_adapter_controller_for_specs<'a>(
+    controller: Option<&'a Arc<dyn crate::execution::AdapterController>>,
+    specs: &[AdapterSpec],
+) -> Result<Option<&'a Arc<dyn crate::execution::AdapterController>>> {
+    if specs.is_empty() {
+        return Ok(None);
+    }
+    controller.map(Some).ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Feature,
+            "dynamic adapters are not configured for this server",
+        )
+    })
+}
+
+pub(super) fn resolve_request_cohort_sync(
+    controller: Option<&Arc<dyn crate::execution::AdapterController>>,
+    specs: &[AdapterSpec],
+) -> Result<AdapterCohort> {
+    let Some(ctrl) = require_adapter_controller_for_specs(controller, specs)? else {
+        return Ok(AdapterCohort::base());
+    };
+    ctrl.resolve_cohort(specs)
+}
+
 pub(super) async fn resolve_request_cohort(
     controller: Option<&Arc<dyn crate::execution::AdapterController>>,
     specs: &[AdapterSpec],
 ) -> Result<AdapterCohort> {
-    if specs.is_empty() {
+    let Some(ctrl) = require_adapter_controller_for_specs(controller, specs)? else {
         return Ok(AdapterCohort::base());
-    }
-    let Some(ctrl) = controller else {
-        return Err(Error::admission(
-            AdmissionError::Feature,
-            "dynamic adapters are not configured for this server",
-        ));
     };
     let ctrl = Arc::clone(ctrl);
     let owned_specs = specs.to_vec();
@@ -529,6 +550,116 @@ pub(super) async fn resolve_request_cohort(
                 format!("adapter cohort resolution task failed: {error}"),
             )
         })?
+}
+
+/// Apply `target` across peer ranks (when multi-host) and local ranks with symmetric rollback to
+/// `AdapterCohort::base()` on recoverable failure so all ranks stay on the same cohort.
+///
+/// On error, returns `(error, recoverable)` where `recoverable == true` guarantees every rank
+/// remains drained, unpoisoned, and synchronized on `controller.active_cohort()`, and
+/// `recoverable == false` always returns `Error::Execution(_)` so admin drain callers classify
+/// the failure as fatal.
+pub(super) fn apply_cohort_coordinated(
+    controller: &dyn crate::execution::AdapterController,
+    target: &AdapterCohort,
+    mut apply_peers: impl FnMut(
+        &AdapterCohort,
+        std::time::Duration,
+    ) -> Result<Option<crate::execution::AdapterSwitchOutcome>>,
+) -> std::result::Result<crate::execution::AdapterSwitchOutcome, (Error, bool)> {
+    let unrecoverable = |err: Error, context: &str| -> (Error, bool) {
+        let err = match err {
+            Error::Execution(_) => err,
+            other => Error::execution(
+                crate::ExecutionError::Worker,
+                format!("{context}: {other}"),
+            ),
+        };
+        (err, false)
+    };
+    let peer_outcome = match apply_peers(target, ADAPTER_SWITCH_TIMEOUT) {
+        Ok(outcome) => outcome,
+        Err(peer_err) => {
+            if matches!(peer_err, Error::Admission(_)) {
+                if !target.is_base() && !controller.active_cohort().is_base() {
+                    if let Err(local_rb_err) = controller.apply_cohort(&AdapterCohort::base()) {
+                        return Err((
+                            Error::execution(
+                                crate::ExecutionError::Worker,
+                                format!(
+                                    "local base-weight rollback failed after peer adapter rejection ({peer_err}): {local_rb_err}"
+                                ),
+                            ),
+                            false,
+                        ));
+                    }
+                }
+                return Err((peer_err, true));
+            }
+            return Err(unrecoverable(peer_err, "peer adapter switch failed"));
+        }
+    };
+    match controller.apply_cohort(target) {
+        Ok(mut local_out) => {
+            if let Some(peer_out) = peer_outcome {
+                local_out.switched |= peer_out.switched;
+                local_out.restored_base |= peer_out.restored_base;
+                local_out.reloaded_bytes = local_out
+                    .reloaded_bytes
+                    .saturating_add(peer_out.reloaded_bytes);
+                local_out.phases_executed = local_out
+                    .phases_executed
+                    .saturating_add(peer_out.phases_executed);
+            }
+            Ok(local_out)
+        }
+        Err(local_err) => {
+            if controller.is_poisoned() || controller.has_undrained_work() {
+                return Err(unrecoverable(
+                    local_err,
+                    "adapter controller poisoned or undrained during switch",
+                ));
+            }
+            if peer_outcome.is_some() {
+                if target.is_base() {
+                    if !controller.active_cohort().is_base() {
+                        return Err(unrecoverable(
+                            local_err,
+                            "rank-0 failed to restore base weights after peers restored base",
+                        ));
+                    }
+                    return Err((local_err, true));
+                }
+                if let Err(peer_rb_err) =
+                    apply_peers(&AdapterCohort::base(), ADAPTER_SWITCH_TIMEOUT)
+                {
+                    return Err((
+                        Error::execution(
+                            crate::ExecutionError::Worker,
+                            format!(
+                                "peer base-weight rollback failed after rank-0 adapter rejection ({local_err}): {peer_rb_err}"
+                            ),
+                        ),
+                        false,
+                    ));
+                }
+                if !controller.active_cohort().is_base() {
+                    if let Err(local_rb_err) = controller.apply_cohort(&AdapterCohort::base()) {
+                        return Err((
+                            Error::execution(
+                                crate::ExecutionError::Worker,
+                                format!(
+                                    "local base-weight rollback failed after rank-0 adapter rejection ({local_err}): {local_rb_err}"
+                                ),
+                            ),
+                            false,
+                        ));
+                    }
+                }
+            }
+            Err((local_err, true))
+        }
+    }
 }
 
 pub(super) async fn list_adapters(State(state): State<Arc<super::HttpState>>) -> Response {
@@ -1403,6 +1534,166 @@ mod tests {
                     .unwrap()
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn apply_cohort_coordinated_keeps_rank0_and_peers_synchronized_on_rejections() {
+        use crate::execution::{
+            AdapterCohort, AdapterController, AdapterDescriptor, AdapterSpec,
+            AdapterSwitchOutcome, ResolvedAdapter,
+        };
+        use std::sync::Mutex;
+
+        struct StubController {
+            active: Mutex<AdapterCohort>,
+            reject_core: Mutex<Option<[u8; 32]>>,
+            reject_base: std::sync::atomic::AtomicBool,
+        }
+        impl AdapterController for StubController {
+            fn list_adapters(&self) -> Result<Vec<AdapterDescriptor>> {
+                Ok(Vec::new())
+            }
+            fn resolve_cohort(&self, _requested: &[AdapterSpec]) -> Result<AdapterCohort> {
+                Ok(AdapterCohort::base())
+            }
+            fn active_cohort(&self) -> AdapterCohort {
+                self.active.lock().unwrap().clone()
+            }
+            fn apply_cohort(&self, target: &AdapterCohort) -> Result<AdapterSwitchOutcome> {
+                if target.is_base() && self.reject_base.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(Error::admission(
+                        AdmissionError::Conflict,
+                        "simulated rank0 base rejection",
+                    ));
+                }
+                if let Some(reject) = *self.reject_core.lock().unwrap()
+                    && target.entries().iter().any(|e| e.core_id == reject)
+                {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        "simulated rank0 missing adapter",
+                    ));
+                }
+                let mut active = self.active.lock().unwrap();
+                let switched = *active != *target;
+                let restored_base = switched && !active.is_base();
+                *active = target.clone();
+                Ok(AdapterSwitchOutcome {
+                    switched,
+                    restored_base,
+                    reloaded_bytes: 0,
+                    phases_executed: usize::from(!target.is_base()),
+                    elapsed_ms: 0.1,
+                })
+            }
+            fn note_base_weights_restored(&self) {
+                *self.active.lock().unwrap() = AdapterCohort::base();
+            }
+        }
+
+        let cohort_a = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+            id: "a".into(),
+            adapter_name: "a".into(),
+            core_id: [0x11; 32],
+            scale: 1.0,
+        }])
+        .unwrap();
+        let cohort_b = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+            id: "b".into(),
+            adapter_name: "b".into(),
+            core_id: [0x22; 32],
+            scale: 1.0,
+        }])
+        .unwrap();
+
+        // 1. Cluster starts on cohort_a. Peers switch to cohort_b, then rank 0 rejects cohort_b
+        //    pre-load (staying on cohort_a). Coordinated rollback must restore BOTH peers AND
+        //    rank 0 to Base so they never diverge.
+        let local = StubController {
+            active: Mutex::new(cohort_a.clone()),
+            reject_core: Mutex::new(Some([0x22; 32])),
+            reject_base: std::sync::atomic::AtomicBool::new(false),
+        };
+        let mut peer_active = cohort_a.clone();
+        let (err, recoverable) =
+            apply_cohort_coordinated(&local, &cohort_b, |cohort, _| {
+                peer_active = cohort.clone();
+                Ok(Some(AdapterSwitchOutcome {
+                    switched: true,
+                    restored_base: true,
+                    reloaded_bytes: 0,
+                    phases_executed: usize::from(!cohort.is_base()),
+                    elapsed_ms: 0.1,
+                }))
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::Admission(AdmissionError::Invalid(_))));
+        assert!(recoverable);
+        assert_eq!(peer_active, AdapterCohort::base());
+        assert_eq!(local.active_cohort(), AdapterCohort::base());
+
+        // 2. Cluster starts on cohort_a. Peers switch to Base, then rank 0 rejects Base while
+        //    remaining on cohort_a -> split Base state is unrecoverable (false) and must escalate
+        //    `Error::Admission(_)` to `Error::Execution(_)` so sleep/balloon drain loops treat it
+        //    as fatal.
+        *local.active.lock().unwrap() = cohort_a.clone();
+        local
+            .reject_base
+            .store(true, std::sync::atomic::Ordering::Release);
+        peer_active = cohort_a.clone();
+        let (err, recoverable) =
+            apply_cohort_coordinated(&local, &AdapterCohort::base(), |cohort, _| {
+                peer_active = cohort.clone();
+                Ok(Some(AdapterSwitchOutcome {
+                    switched: true,
+                    restored_base: true,
+                    reloaded_bytes: 0,
+                    phases_executed: 0,
+                    elapsed_ms: 0.1,
+                }))
+            })
+            .unwrap_err();
+        assert!(!recoverable);
+        assert!(
+            matches!(err, Error::Execution(crate::ExecutionError::Worker(_))),
+            "unrecoverable split-Base failure must be Error::Execution, got {err:?}"
+        );
+
+        // 3. Poisoned controller returning Error::Admission(_) must also escalate to
+        //    Error::Execution(_) with recoverable == false.
+        struct PoisonedAdmissionController;
+        impl AdapterController for PoisonedAdmissionController {
+            fn list_adapters(&self) -> Result<Vec<AdapterDescriptor>> {
+                Ok(Vec::new())
+            }
+            fn resolve_cohort(&self, _specs: &[AdapterSpec]) -> Result<AdapterCohort> {
+                Ok(AdapterCohort::base())
+            }
+            fn active_cohort(&self) -> AdapterCohort {
+                AdapterCohort::base()
+            }
+            fn apply_cohort(&self, _target: &AdapterCohort) -> Result<AdapterSwitchOutcome> {
+                Err(Error::admission(
+                    AdmissionError::Conflict,
+                    "controller poisoned during sleeping reload",
+                ))
+            }
+            fn note_base_weights_restored(&self) {}
+            fn is_poisoned(&self) -> bool {
+                true
+            }
+        }
+        let (err, recoverable) = apply_cohort_coordinated(
+            &PoisonedAdmissionController,
+            &AdapterCohort::base(),
+            |_, _| Ok(None),
+        )
+        .unwrap_err();
+        assert!(!recoverable);
+        assert!(
+            matches!(err, Error::Execution(crate::ExecutionError::Worker(_))),
+            "unrecoverable poisoned failure must be Error::Execution, got {err:?}"
         );
     }
 }
